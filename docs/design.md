@@ -1,0 +1,1035 @@
+# mini-sglang-cpp 设计文档
+
+> 状态：设计稿 v0.1（尚未开始实现）
+> 参考实现：`/Users/lei1.liu/ll-workspace/mini-sglang`（commit `9a91cfa`）
+> 目标：用 C++ 重写一遍 mini-sglang，学习系统设计与 C++ 并发/资源管理。**学习重点是 scheduler / radix cache / batching / 多进程 IPC / API server，不是写 CUDA kernel。**
+
+---
+
+## 0. 先读这一节：调研中发现的、会改变原始设想的事实
+
+设计之前我读完了原项目 `python/minisgl/` 下的全部代码（约 7.5k 行 Python，外加 `kernel/csrc` 里已有的约 2k 行 C++/CUDA 和 193 行 Triton），并登录了你的 A10G pod（内部 k8s 集群）做了只读核查。以下事实直接塑造了后面的设计，**其中第 1、2 条修正了"直接链接 FlashInfer / sgl_kernel 的 C++ 库"这一决策的落地方式**，需要你知情。
+
+| # | 事实 | 证据 | 对设计的影响 |
+|---|------|------|-------------|
+| 1 | **FlashInfer 没有稳定的 C++ API，也没有 CMake 目标。** 它的 kernel 是按 (dtype, head_dim, ...) 组合 JIT/AOT 生成的一个个 `.so`，是 **tvm-ffi 模块**（只依赖 `libcudart`，不依赖 libtorch），入口是 `plan()` / `run()` 两个 tvm-ffi 函数，参数是 DLPack 张量和一长串标量。 | pod 上 `flashinfer_jit_cache/providers/sm80/jit_cache/*/*.so`，`readelf` 只 NEEDED `libcudart.so.13`；`flashinfer/jit/core.py:602` 用 `tvm_ffi.load_module`；仓库根无 `CMakeLists.txt` | 不是"链接"，而是 **运行时 `dlopen` + tvm-ffi C++ API 调用**。参数顺序是 FlashInfer 的内部契约，随版本变，必须 **pin 版本** 并写一个薄适配层（§5.3）。好消息：原项目 `kernel/csrc` 本来就用 tvm-ffi，技术栈一致。 |
+| 2 | **sgl_kernel 的算子通过 `TORCH_LIBRARY(sgl_kernel, ...)` 注册**，`.so` 依赖 libtorch；dlopen 后可经 `c10::Dispatcher` 在 C++ 里调用。`.so` 里有一个未定义符号 `PyModule_Create2`（Python 模块入口）。 | `strings` 看到 `fwd(Tensor q, ...) -> ...`、`rmsnorm(...)` 等 schema；`nm -D -u` 只有 `PyModule_Create2`；无 `BIND_NOW` | **能否在无 Python 进程里 dlopen 是第一个要验证的风险**（Phase 0 spike，§9）。懒绑定下 `dlopen(RTLD_LAZY)` 理论上可行，因为 `PyInit_*` 永远不会被调用；若失败，兜底方案是自己提供一个 stub `PyModule_Create2` 符号。 |
+| 3 | **sgl_kernel 一个库就覆盖了几乎所有非 attention 算子**：`rmsnorm`、`fused_add_rmsnorm`、`silu_and_mul`、`gelu_and_mul`、`rotary_embedding`、`topk_softmax`、`moe_align_block_size`、`moe_sum_reduce`、`top_p/min_p_sampling_from_probs`、`top_k/top_p_renorm_probs`，以及 FA 的 `fwd`。 | `strings` + `grep torch.ops.sgl_kernel.*` | C++ 版 **不需要** 对接 FlashInfer 的 norm/rope/sampling 模块。FlashInfer 只剩 `fi` attention 一个接入点。 |
+| 4 | **MoE 的 grouped GEMM 在原版是 Triton kernel（`fused_moe_kernel`）**，C++ 里没有现成等价物。 | `kernel/triton/fused_moe.py`、`kernel/moe_impl.py` | 这是"不自己写 kernel"原则的唯一缺口。给出三个选项（§5.5），**默认选项 B：Qwen3-MoE 放到 Phase 8，最后做，并且可能降级为"按 expert 循环 + libtorch GEMM"的慢速参考实现**。 |
+| 5 | **sgl_kernel 的 schema 随版本变化。** 原项目调用 `topk_softmax(topk_weights, topk_ids, gating_output, renormalize)`；pod 上 0.4.9 的 schema 多了 `moe_softcapping` 和 `correction_bias` 两个参数。 | pod 上 `strings` 输出 | 必须 pin 版本；封装层在 **启动时校验 schema 字符串**，不匹配就 fail-fast 而不是在运行中崩溃（§5.4）。 |
+| 6 | **A10G = sm_86，23GB，4 卡之间是 PCIe（PHB），无 NVLink。** `sgl_kernel/flash_ops.abi3.so`（FA3）含 `sm_80/sm_86/sm_90a` SASS，`sm100/common_ops` 含 `sm_80/89/90/100/120a`（**无 `sm_86`**，但有 `sm_80`，可向前兼容运行）。 | `cuobjdump --list-elf` | A10G 上 **`fa` 和 `fi` 理论上都能跑**（FA3 的 sm86 SASS 存在，这点只读了源码注释和 SASS 列表，**未实测**）；`trtllm` fmha 需要 sm100，**A10G 上不可测**。TP 的正确性可测，**性能不可代表 NVLink 机器**。 |
+| 7 | pod 上已有：Qwen2.5-0.5B/7B-Instruct 完整权重、cmake 3.31、g++ 13.3、CUDA 13.0、torch 2.14.1+cu130（cxx11abi=True，带 `TorchConfig.cmake` 与全部 c10d 头文件）、cargo、compute-sanitizer/nsys/ncu/gdb、可访问 GitHub 与 HuggingFace。**没有**：cppzmq、msgpack-c、gtest 库（只有头文件）。pod 里已有一份原版 mini-sglang（`/root/mini-sglang`，同一 commit）可作为 **对照基准（golden reference）**。 | `ls`/`which` | 测试方案可以直接拿 Python 版当 oracle（§10）。第三方依赖用 CMake `FetchContent` 在 pod 内拉取。 |
+| 8 | **你的 Mac 没有 CUDA、没有 ninja/cargo。** | `which` | 本机只能做 **纯 CPU 部分** 的开发与单测（radix cache、scheduler 逻辑、消息序列化）。所有 GPU 代码必须在 pod 上编译与测试。这也反过来决定了模块划分：**把"纯逻辑"和"碰 CUDA"严格分层**（§2）。 |
+| 9 | pod 里有 **两份 NCCL**：系统 `libnccl.so.2.28.3` 和 pip 的 `nvidia-nccl-cu13 2.30.7`；libtorch 链接的是后者。 | `ldd`、`find` | 自己的 NCCL 调用必须与 libtorch 用 **同一份** `libnccl.so`，否则同一进程里两份 NCCL 符号冲突，表现为随机挂起。CMake 里显式取 libtorch 依赖的那份（§5.2）。 |
+
+---
+
+## 1. 整体架构
+
+### 1.1 进程划分
+
+与原版一致：**不做单进程多线程简化**。
+
+```
+                                 ┌──────────────────────────────────────────────┐
+  HTTP client ──── :1919 ──────► │  api_server  (1 process, Drogon)             │
+  (OpenAI SDK / curl)            │   - HTTP 线程池：解析请求、写 SSE            │
+        ▲                        │   - ZMQ 线程：1 个 PULL(收 UserReply)         │
+        │ SSE / JSON             │                 1 个 PUSH(发 TokenizeMsg)    │
+        │                        └───────────┬──────────────────────▲────────────┘
+        │                         PUSH/PULL  │ TokenizeMsg/AbortMsg │ BatchFrontendMsg
+        │                         ipc://     ▼                      │ (UserReply[])
+        │                        ┌─────────────────────────────────────────────┐
+        │                        │  tokenizer  (N≥0 processes)                 │
+        │                        │   text/chat → token ids (+chat template)    │
+        │                        └───────────┬─────────────────────────────────┘
+        │                                    │ UserMsg / AbortBackendMsg (PUSH→PULL, ipc://)
+        │                                    ▼
+        │            ┌────────────────────────────────────────────────────────────┐
+        │            │  scheduler rank0  (1 process / GPU0)                       │
+        │            │   - recv from tokenizer (PULL)                             │
+        │            │   - PUB 广播 raw bytes ───────────┐                        │
+        │            │   - NCCL/TCPStore 广播消息条数    │                        │
+        │            │   - Engine: model fwd + sampling  │                        │
+        │            │   - send DetokenizeMsg (PUSH)     │                        │
+        │            └───────────────┬───────────────────┼────────────────────────┘
+        │                            │                   │ ZMQ PUB/SUB (ipc://)
+        │                            │                   ▼
+        │                            │        ┌──────────────────────────┐
+        │                            │        │ scheduler rank1..N-1     │
+        │                            │        │  (1 process / GPU_i)     │
+        │                            │        │  SUB + 同样的 Engine      │
+        │                            │        └────────────▲─────────────┘
+        │                            │                     │
+        │                            │       NCCL all-reduce / all-gather (GPU↔GPU, 每层都发生)
+        │                            │       CPU 侧 barrier/broadcast: TCPStore + gloo-like (见 §6.3)
+        │                            ▼
+        │                       ┌──────────────────────────────────────────┐
+        └───────────────────────│  detokenizer (1 process)                 │
+          BatchFrontendMsg      │   token id → incremental text (UTF-8 安全)│
+          (PUSH→PULL)           └──────────────────────────────────────────┘
+```
+
+> 原版里 `num_tokenizer=0` 表示 tokenizer 与 detokenizer **共用同一进程**（共享同一个 PULL 地址）。C++ 版保留这个选项，默认也是 0。
+
+### 1.2 数据流（一次请求的完整路径）
+
+1. `POST /v1/chat/completions` → api_server 的 HTTP 线程。分配 `uid`（`std::atomic<uint64_t>`），在 `RequestTable` 里登记一个 `ReplyChannel`（§4.6），通过 ZMQ PUSH 发出 `TokenizeMsg{uid, text|messages, SamplingParams}`。
+2. tokenizer 收到后套 chat template、encode，发 `UserMsg{uid, input_ids(int32[]), SamplingParams}` 给 scheduler rank0。
+3. rank0 从 PULL 取出 **raw bytes**，**不解码就先 PUB 出去**（让其他 rank 尽早拿到），再自己解码。rank0 同时通过 CPU 集合通信广播"本轮消息条数"，让所有 rank 对"本轮处理几条消息"达成一致（这是原版 `_recv_msg_multi_rank0/1` 的核心不变量，**必须保留**，见 §6.3）。
+4. 每个 rank 独立跑完全相同的 scheduler 决策（确定性），构造相同的 `Batch`，执行 `Engine::forward_batch`。TP 通信（每层 2 次 all-reduce + embedding/lm_head）走 NCCL。
+5. 只有 rank0 采样出的 token 会被回传：`DetokenizeMsg{uid, next_token, finished}` → detokenizer。
+6. detokenizer 做增量解码，`UserReply{uid, incremental_output, finished}` → api_server。
+7. api_server 的 ZMQ 线程把 reply 投递到对应 `ReplyChannel`，唤醒 HTTP 连接写出一个 SSE chunk。
+
+**确定性是整个 TP 设计的前提**：所有 rank 不通过通信来协商调度结果，而是各自用相同输入、相同代码算出相同 `Batch`。这意味着调度代码里 **不允许出现任何非确定来源**（`unordered_set` 的迭代顺序、指针地址排序、时间戳比较、多线程竞争）。原版的 commit `9a91cfa` "Stabilize decode batch request order across TP ranks" 修的就是这类 bug —— 它把 `set` 改成按 `uid` 排序。C++ 版从一开始就用 `std::map<uid, ...>` 或显式排序，**不使用 `unordered_*` 做调度迭代**。
+
+### 1.3 IPC 拓扑（沿用原版地址方案）
+
+| 地址 | 类型 | bind 方 | connect 方 | 载荷 |
+|------|------|--------|-----------|------|
+| `backend` | PUSH→PULL | scheduler rank0 | tokenizer ×N、detokenizer-as-tokenizer | `BaseBackendMsg` |
+| `detokenizer`(= tokenizer 共享时同址) | PUSH→PULL | tokenizer 进程(共享) | scheduler rank0, api_server | `BaseTokenizerMsg` |
+| `frontend` | PUSH→PULL | api_server | tokenizer/detokenizer | `BaseFrontendMsg` |
+| `broadcast` | PUB→SUB | scheduler rank0 | scheduler rank1..N-1 | `BaseBackendMsg` raw bytes |
+
+地址格式 `ipc:///tmp/minisgl_<k>.pid=<launcher_pid>`，由 launcher 进程的 pid 做后缀以支持多实例并存。退出时必须 `unlink` 这些 socket 文件（原版靠进程被 kill，C++ 版显式清理，见 §8）。
+
+---
+
+## 2. 目录与模块结构
+
+**分层原则**：依赖只能向下。`L0` 不依赖 CUDA 与 libtorch，可以在 Mac 上编译和单测。
+
+```
+mini-sglang-cpp/
+├── CMakeLists.txt
+├── cmake/                    # FindXXX / 依赖拉取 / CUDA 配置
+├── docs/design.md            # 本文
+├── third_party/              # 通过 FetchContent，不进 git（除 lock 文件）
+├── include/minisgl/          # 公共头（按模块镜像 src/）
+├── src/
+│   ├── L0 纯 C++（无 CUDA、无 libtorch）──────────────────────────────
+│   │   ├── common/           ← utils/        Registry<T>、Logger、Env、div_ceil 等、Result/Error
+│   │   ├── message/          ← message/      消息结构体 + 序列化（§7）
+│   │   ├── ipc/              ← utils/mp.py   ZmqPush/Pull/Pub/Sub 封装 + msgpack
+│   │   ├── radix/            ← kvcache/radix_cache.py + naive_cache.py（CPU 侧树结构）
+│   │   ├── sched_core/       ← scheduler/{prefill,decode,table,cache(逻辑部分)}.py
+│   │   ├── tokenizer/        ← tokenizer/    tokenizers-cpp + minja + 增量 detokenize
+│   │   └── http/             ← server/api_server.py   Drogon handler（不含启动逻辑）
+│   │
+│   ├── L1 依赖 libtorch/CUDA ─────────────────────────────────────────
+│   │   ├── core/             ← core.py       Req/Batch/Context（含 at::Tensor 成员）
+│   │   ├── kernels/          ← kernel/ + sgl_kernel + flashinfer 的"外部算子适配层"（§5.3）
+│   │   ├── dist/             ← distributed/  DistributedImpl 抽象 + NCCL/c10d 两种实现
+│   │   ├── kvcache/          ← kvcache/mha_pool.py   GPU 侧 KV pool（radix/ 的 GPU 绑定）
+│   │   ├── attention/        ← attention/    BaseAttnBackend + fa/fi/trtllm/hybrid
+│   │   ├── moe/              ← moe/          BaseMoeBackend
+│   │   ├── layers/           ← layers/       Linear/Embedding/Norm/Rope/Attention/MoE
+│   │   ├── models/           ← models/       BaseLLMModel + llama/qwen2/qwen3/qwen3_moe/mistral
+│   │   │                                     + ModelConfig(从 HF config.json 解析) + weight loader
+│   │   ├── engine/           ← engine/       Engine、GraphRunner、Sampler
+│   │   └── scheduler/        ← scheduler/    Scheduler 主循环（把 sched_core 与 engine 粘起来）
+│   │
+│   └── L2 可执行文件 ────────────────────────────────────────────────
+│       └── apps/
+│           ├── minisgl_launcher.cpp   ← server/launch.py + __main__   fork/exec 各子进程
+│           ├── minisgl_scheduler.cpp  ← 单个 TP rank 入口
+│           ├── minisgl_tokenizer.cpp
+│           ├── minisgl_api_server.cpp
+│           └── minisgl_shell.cpp      ← shell 模式（§6.6）
+└── tests/
+    ├── unit/                 # L0 单测（Mac + pod 都能跑）
+    ├── gpu/                  # L1 单测（仅 pod）
+    ├── integration/          # 多进程 + 对照 Python 版
+    └── golden/               # 从 Python 版导出的 oracle 数据（logits、token 序列、radix 操作 trace）
+```
+
+### 2.1 原版模块 → C++ 模块映射（含"不迁移"的）
+
+| Python 模块 | C++ 位置 | 说明 |
+|---|---|---|
+| `core.py` | `core/` | `SamplingParams` 在 L0（`message/` 需要它），`Req/Batch/Context` 在 L1 |
+| `env.py` | `common/env.h` | `MINISGL_*` 环境变量，用 `std::getenv` + 类型化解析 |
+| `utils/registry.py` | `common/registry.h` | 通用 `Registry<Factory>`，§3.1 |
+| `utils/mp.py` | `ipc/` | ZMQ 封装 |
+| `utils/hf.py`、`models/config.py` | `models/config.cpp` | **不能用 `transformers.AutoConfig`**，自己解析 `config.json`（nlohmann::json）。`ModelConfig::from_hf` 里那堆 `getattr` 兜底（`text_config`、`rope_scaling.rope_theta`、`head_dim` 缺省）要逐条移植并配单测 |
+| `models/weight.py` | `models/weight_loader.cpp` | safetensors 格式很简单（8 字节 header 长度 + JSON header + 原始数据），**自己写 mmap 读取器**（~150 行），不依赖 Python 的 `safetensors` |
+| `kernel/csrc/**` | `kernels/` | **原样复用**：`store.cu`、`index.cu`、`radix.cpp`(fast_compare_key)、`pynccl.cu`。它们已经是 C++/CUDA，只是 tvm-ffi 绑定 → 改成直接函数 |
+| `kernel/triton/**` | ✘ 不迁移 | 见 §5.5 |
+| `engine/graph.py` | `engine/graph_runner.cpp` | 用 `at::cuda::CUDAGraph` |
+| `llm/llm.py`（offline） | 暂不迁移 | 列入 Phase 9 可选 |
+| `benchmark/` | ✘ 不迁移 | 继续用 Python 版的 benchmark 客户端打 C++ server（也是兼容性测试） |
+
+---
+
+## 3. 关键抽象的 C++ 设计
+
+### 3.0 总原则：什么时候用虚函数，什么时候用模板
+
+- **运行时按字符串/配置选择的 → 抽象基类 + 虚函数 + 工厂注册表**。例如 attention backend（`--attn fa,fi`）、cache 类型（`--cache radix`）、MoE backend、model 架构（来自 `config.json`）。这些每个 forward 只调用几十到几百次，虚调用开销（~ns）相对 GPU kernel（~10-100µs）可以忽略。
+- **编译期已知、在热路径内层循环里的 → 模板**。例如 radix tree 的 key 函数（page_size==1 vs >1）、msgpack 序列化的字段遍历。
+- **不要为了"看起来 C++"而用模板**：这个项目里没有任何一处热点是被虚调用卡住的。
+
+### 3.1 统一的注册机制：`Registry<Factory>`
+
+原版有 **四套** 手写的注册方式（`Registry` 类 ×3、`_MODEL_REGISTRY` 字典 ×1、`BaseBackendMsg.decoder` 用 `globals()` ×3）。C++ 统一成一个：
+
+```cpp
+// common/registry.h  —— 设计签名，非最终代码
+template <class Factory>
+class Registry {
+ public:
+  static Registry& instance();                         // Meyers singleton，规避静态初始化顺序问题
+  bool add(std::string name, Factory f);               // 重名 → 返回 false（由宏转为 abort）
+  const Factory& at(std::string_view name) const;      // 不存在 → throw，信息里列出全部已注册名
+  std::vector<std::string> names() const;              // 给 --help / 校验用
+};
+
+// 注册宏：在 .cpp 里放一个静态对象，构造函数里 add
+#define MINISGL_REGISTER(RegistryT, name, factory) \
+  static const bool MINISGL_UNIQUE(_reg_) = RegistryT::instance().add(name, factory)
+```
+
+**已知陷阱（必须在设计里就处理，不能留到实现时撞上）**：静态库里没被引用的 `.o` 会被链接器丢弃，导致 `MINISGL_REGISTER` 根本没执行。对策：所有带注册的 `.cpp` 编进 **OBJECT library** 或 `-Wl,--whole-archive`，并在启动时 `assert(Registry::names()` 包含预期项`)`，把"静默丢失"变成"启动即崩"。
+
+### 3.2 Attention Backend
+
+```cpp
+// attention/base.h
+struct AttnMetadata {                       // 对应 BaseAttnMetadata
+  virtual ~AttnMetadata() = default;
+  virtual at::Tensor last_indices(int64_t bs) const = 0;   // 原 get_last_indices
+};
+
+class AttnBackend {                         // 对应 BaseAttnBackend
+ public:
+  virtual ~AttnBackend() = default;
+  virtual at::Tensor forward(const at::Tensor& q, const at::Tensor& k, const at::Tensor& v,
+                             int layer_id, Batch& batch) = 0;
+  virtual void prepare_metadata(Batch& batch) = 0;
+  virtual void init_capture_graph(int64_t max_seq_len, std::span<const int> bs_list) = 0;
+  virtual void prepare_for_capture(Batch& batch) = 0;
+  virtual void prepare_for_replay(Batch& batch) = 0;
+};
+
+class HybridBackend final : public AttnBackend {   // 组合，不继承具体实现
+  std::unique_ptr<AttnBackend> prefill_, decode_;
+  // forward / prepare_metadata 按 batch.is_prefill() 路由；
+  // graph 相关三个函数只转发给 decode_（与原版一致：graph 只用于 decode）
+};
+
+using AttnBackendFactory = std::function<std::unique_ptr<AttnBackend>(const ModelConfig&, Context&)>;
+using AttnRegistry = Registry<AttnBackendFactory>;
+```
+
+**`attn_metadata` 的多态与 downcast**：原版 `batch.attn_metadata` 是基类类型，具体 backend 内部 `assert isinstance(metadata, FAMetadata)`。C++ 里 `Batch::attn_metadata` 是 `std::unique_ptr<AttnMetadata>`，backend 内部用 `static_cast<FAMetadata&>`（Debug 构建下用 `dynamic_cast` + 断言）。**不用 `std::variant`**，因为那会让 `Batch` 的头文件依赖所有 backend，破坏"加 backend 不改核心文件"。
+
+**`HybridBackend` 带来的一个微妙点**：prefill 用的 metadata 是 `FAMetadata`，decode 用的是 `FIMetadata`，同一个 `Batch` 在一次迭代里只会走其中一条路，所以类型一致；但 `Batch` 的 padding/graph 逻辑只在 decode 生效。要在 `HybridBackend::prepare_metadata` 里保证 **不会拿 prefill 的 metadata 喂给 decode backend**，写成单测。
+
+#### 如何新增一个 attention backend（改动清单）
+
+| 步骤 | 文件 | 是否必须 |
+|---|---|---|
+| 1. 新建 `src/attention/xxx.cpp`，实现 `AttnBackend` 与 `XxxMetadata` | 新文件 | ✔ |
+| 2. 文件末尾 `MINISGL_REGISTER(AttnRegistry, "xxx", [](auto& cfg, auto& ctx){...})` | 同上 | ✔ |
+| 3. `src/attention/CMakeLists.txt` 的源文件列表里加这个 `.cpp` | 1 行 | ✔ |
+| 4. 若有硬件/page_size 约束（如 trtllm 只支持 page 16/32/64），在 `engine/config_adjust.cpp` 的 `adjust_config()` 里加一条规则 | 可选 | 视情况 |
+
+**共 3 个必改位置（其中 2 个在同一个新文件内），核心代码 `engine/`、`core/`、`scheduler/` 零修改。** `--attn xxx` 的合法性校验自动来自 `AttnRegistry::names()`，不用改 CLI 解析。
+
+### 3.3 KV Cache 与 Prefix Cache
+
+原版把 "GPU 上的 KV 张量池" 与 "前缀树" 分成两个独立抽象。C++ 版沿用，并且让前缀树这一层 **完全不碰 CUDA**，因为它只存"索引"：
+
+```cpp
+// kvcache/pool.h  —— GPU 张量池
+class KVCachePool {                          // BaseKVCachePool
+ public:
+  virtual ~KVCachePool() = default;
+  virtual at::Tensor k_cache(int layer) const = 0;
+  virtual at::Tensor v_cache(int layer) const = 0;
+  virtual void store_kv(const at::Tensor& k, const at::Tensor& v,
+                        const at::Tensor& out_loc, int layer) = 0;
+  virtual c10::Device device() const = 0;
+  virtual at::ScalarType dtype() const = 0;
+  virtual int num_layers() const = 0;
+};
+// 目前只有 MHAKVCache；MLA 等是未来的第二个实现，不改接口。
+```
+
+```cpp
+// radix/prefix_cache.h  —— L0，不含 at::Tensor
+using TokenId  = int32_t;
+using SlotIdx  = int32_t;                    // KV 池里的 token 槽位（page_size=1 视角）
+
+struct CacheHandle {                         // BaseCacheHandle
+  int64_t cached_len = 0;
+  virtual ~CacheHandle() = default;
+  virtual std::span<const SlotIdx> matched_indices(std::vector<SlotIdx>& scratch) const = 0;
+};
+using CacheHandlePtr = std::shared_ptr<const CacheHandle>;  // 见 §4 所有权讨论
+
+class PrefixCache {                          // BasePrefixCache
+ public:
+  virtual ~PrefixCache() = default;
+  virtual void lock_handle(const CacheHandle&, bool unlock) = 0;
+  virtual MatchResult  match_prefix (std::span<const TokenId>) = 0;
+  virtual InsertResult insert_prefix(std::span<const TokenId>, std::span<const SlotIdx>) = 0;
+  virtual std::vector<SlotIdx> evict(int64_t size) = 0;
+  virtual SizeInfo size_info() const = 0;
+  virtual void check_integrity() const = 0;
+};
+```
+
+**关键设计决定：L0 的 `PrefixCache` 用 `std::span<const int32_t>` / `std::vector<int32_t>` 而不是 `at::Tensor`。** 原版里 radix 节点的 `_key`/`_value` 是 CPU/GPU tensor，这是为了方便，不是必须——radix tree 的 `value` 是页表索引，和 `free_slots`、`page_table` 的交互发生在 `CacheManager`（L1）。把它设计成纯 C++ 之后：
+
+- 可以在 Mac 上用 gtest 对 radix 做大量随机操作的属性测试（和 Python 版逐步对照）；
+- 避免 "radix 节点的 value 到底是 CPU 还是 GPU tensor" 这类生命周期问题；
+- `CacheManager` 在 L1 里把 `vector<SlotIdx>` 与 GPU `free_slots` 张量做必要的 H2D/D2H。
+
+**代价**：原版 `free_slots` 是 GPU 上的 `Tensor`，`_free` 用 `torch.cat` 追加。C++ 版有两个选择，**推荐 B**：
+- A. 保持 GPU `free_slots`（一比一移植）；
+- B. `free_slots` 改成 CPU 侧 `std::vector<SlotIdx>`（或位图 + free list），只在构造 `page_table` 写入时才拷到 GPU。理由：原版 `_allocate` 在 CPU 线程里被调用，`torch.cat` 的开销与同步在 C++ 里没有 Python 的"反正都慢"的遮蔽效果；CPU 侧 free list 是纯整数操作，更快、更易测、也消灭了一类 GPU 同步点。
+
+**radix tree 的节点所有权**（这是整个项目里最容易写出内存 bug 的地方）：
+
+```cpp
+struct RadixNode {
+  std::vector<TokenId> key;                    // 本节点边上的 token
+  std::vector<SlotIdx> value;                  // 对应的 KV 槽位，|value| == |key|
+  RadixNode* parent = nullptr;                 // 非拥有指针
+  std::map<KeyType, std::unique_ptr<RadixNode>> children;  // 父拥有子（唯一所有者）
+  int ref_count = 0;
+  uint64_t timestamp = 0;                      // 用单调逻辑时钟，不用 wall-clock，保证 TP 各 rank 驱逐顺序一致
+};
+```
+
+- 父拥有子（`unique_ptr`），子持有 `parent` 裸指针。**无环、无引用计数、无 shared_ptr**。
+- `CacheHandle` 持有 `RadixNode*`（非拥有）。其有效性靠 **`ref_count > 0` 的不变量**保证：只要有 handle 被 lock，沿途节点就不会被 `evict`；`split_at` 会新建父节点并转移 `ref_count`，所以持有旧节点指针的 handle 仍然有效（该节点继续存在，只是变成了子节点）。
+- **未 lock 的 handle 不得解引用**。原版的 docstring 写了这一点，C++ 版把它变成 Debug 断言：`RadixCacheHandle` 记录创建时的 `tree_epoch`，解引用时若 `evict` 已推进了 epoch 且该节点 `ref_count==0` 则 abort。
+- **`timestamp` 用逻辑时钟（递增计数器）而不是 `time.monotonic_ns()`**。原版用墙钟，多个 TP rank 各自取时间，理论上驱逐顺序可能不一致，进而导致各 rank 的 `free_slots` 不同步 —— 这在 Python 版是潜伏 bug（只是因为几乎总是同一微秒内顺序相同而不容易暴露）。C++ 版借重写之机改成逻辑时钟，**这是一处有意的行为修正，需要在测试里单独说明**。
+
+#### 新增一种 prefix cache 的改动清单
+
+| 步骤 | 文件 |
+|---|---|
+| 1. 新建 `src/radix/xxx_cache.{h,cpp}`，实现 `PrefixCache` + 自己的 `CacheHandle` 子类 | 新文件 |
+| 2. 末尾 `MINISGL_REGISTER(CacheRegistry, "xxx", ...)` | 同上 |
+| 3. `src/radix/CMakeLists.txt` 加一行 | 1 行 |
+
+`--cache xxx` 校验同样自动。**核心零修改。**
+
+### 3.4 Model
+
+```cpp
+// models/base.h
+class LLMModel {                              // BaseLLMModel (+ BaseOP 的参数管理)
+ public:
+  virtual ~LLMModel() = default;
+  virtual at::Tensor forward(Context& ctx) = 0;          // 输出 logits
+  virtual ParamMap named_parameters() = 0;               // "layers.0.self_attn.qkv_proj.weight" → Tensor&
+};
+using ModelFactory = std::function<std::unique_ptr<LLMModel>(const ModelConfig&)>;
+using ModelRegistry = Registry<ModelFactory>;            // key = HF config.json 的 architectures[0]
+```
+
+**关于 `BaseOP` 的 `__dict__` 反射**：原版的 `state_dict()` / `load_state_dict()` 靠遍历 `self.__dict__` 自动发现子模块与参数。C++ 没有等价物。三种方案：
+
+| 方案 | 做法 | 评价 |
+|---|---|---|
+| A. 用 `torch::nn::Module` | 继承它，`register_module` / `register_parameter` | 免费得到 `named_parameters()`，但 `Module` 的 `forward` 签名约束多、与 CUDA Graph 捕获的交互需验证；引入对 libtorch nn 的深度依赖 |
+| **B. 自己的 `Module` 基类 + 显式注册（推荐）** | `register_param("weight", &weight_)`、`register_child("self_attn", &self_attn_)` 在构造函数里调用，基类持有 `vector<pair<string, T*>>` | ~100 行，行为完全可控，名字与 HF checkpoint 的 key 一一对应；**比"魔法"更适合教学** |
+| C. 宏/反射 | 不推荐，过度工程 | — |
+
+选 B。`OPList`（`layers.0, layers.1...`）也是 `register_child(std::to_string(i), ...)`。
+
+**权重加载的"一次分配"原则**：原版先 `torch.device("meta")` 建空模型，再整体 `load_state_dict`。C++ 版：模型构造时按 `ModelConfig` 和 TP 切分直接 `at::empty({...}, device)` 分配好参数张量；loader 逐个 safetensors tensor 读出 → 切 shard → `copy_` 到已分配好的目标张量，**不产生第二份**。QKV/gate_up 合并（`_MERGE_GROUPS`）变成"写入目标张量的某个 slice"，天然不需要 `merge_buf`。MoE expert stacking 同理（写入 `[E, ...]` 的第 e 个切片）。
+
+#### 如何新增一个模型架构（改动清单）——对应原版的"易于加新模型"
+
+以"新增 `GemmaForCausalLM`"为例：
+
+| 步骤 | 文件 | 说明 |
+|---|---|---|
+| 1. 新建 `src/models/gemma.cpp`：写 `GemmaDecoderLayer`、`GemmaForCausalLM`（复用 `layers/` 里的 `RopeAttn`、`GatedMLP`、`RMSNormFused`） | 新文件 | 绝大多数新模型的差异只是层的组合方式和几个 flag，原版 `qwen2/qwen3/llama/mistral` 每个都只有 ~85 行 |
+| 2. 文件末尾 `MINISGL_REGISTER(ModelRegistry, "GemmaForCausalLM", ...)` | 同上 | key = HF `architectures[0]` |
+| 3. `src/models/CMakeLists.txt` 加一行 | 1 行 | |
+| 4. 若 config 有新字段，在 `ModelConfig::from_hf` 里加一行解析 | 视情况 | |
+| 5. 若 HF 权重名与本项目参数名不同，在 `weight_loader` 的 rename 表里加一条 | 视情况 | |
+
+**必改 3 处，且 2 处在同一个新文件内。** 对比原版：新增 `models/xxx.py` + 改 `models/register.py` 的字典（2 处）。C++ 多了 CMake 一行，但换来了"注册表不必集中编辑"（不会在 `register.cpp` 上产生合并冲突）。
+
+### 3.5 MoE Backend
+
+```cpp
+class MoeBackend {                            // BaseMoeBackend
+ public:
+  virtual ~MoeBackend() = default;
+  virtual at::Tensor forward(const at::Tensor& hidden, const at::Tensor& w1, const at::Tensor& w2,
+                             const at::Tensor& gating_output, int topk, bool renormalize,
+                             std::string_view activation, bool apply_router_weight_on_input) = 0;
+};
+using MoeRegistry = Registry<std::function<std::unique_ptr<MoeBackend>()>>;
+```
+
+具体实现见 §5.5。新增 backend 的改动清单与 attention 完全同构（新 `.cpp` + 注册宏 + CMake 一行）。
+
+### 3.6 Distributed
+
+```cpp
+// dist/distributed.h
+class DistributedImpl {                       // 对应 DistributedImpl
+ public:
+  virtual ~DistributedImpl() = default;
+  virtual at::Tensor all_reduce(at::Tensor x) = 0;       // 原地求和，返回同一个张量
+  virtual at::Tensor all_gather(const at::Tensor& x) = 0;// 沿 dim0 拼接
+};
+
+class NcclDirectImpl  final : public DistributedImpl;  // 对应 pynccl：直接调 NCCL C API + 对称内存缓冲
+class C10dImpl        final : public DistributedImpl;  // 对应 TorchDistributedImpl：用 ProcessGroupNCCL
+```
+
+**原版的"插件栈"（`plugins: List[DistributedImpl]`，取最后一个）在 C++ 里不要复刻**——它是用全局可变列表实现的运行时开关，本质上只有"选一个"。C++ 版：`Context` 持有一个 `std::unique_ptr<DistributedImpl>`，由 `Engine` 在初始化通信时按 `use_nccl_direct` 选择并注入。**不用全局，不用 `static` 可变状态。**
+
+**CPU 侧集合通信**（原版的 `tp_cpu_group` = gloo）：用于 (a) 各 rank 同步可用显存 min/max，(b) 广播"消息条数"，(c) NCCL unique id 分发，(d) shutdown barrier。libtorch 的 c10d 里有 `ProcessGroupGloo`，但 libtorch 官方 wheel 是否包含 gloo 后端需要 Phase 0 验证。**备选（更简单、更好控制）：自己用 `c10d::TCPStore`（libtorch 自带）做 KV 型同步** —— `set/get/wait/add` 足以实现 barrier 与小数据 broadcast，见 §6.3。
+
+### 3.7 Message
+
+见 §7，是一整章。
+
+---
+
+## 4. 核心数据结构与所有权
+
+### 4.1 总览表
+
+| 对象 | 谁创建 | 谁拥有 | 谁销毁 | 智能指针 | 生命周期 |
+|---|---|---|---|---|---|
+| `Engine` | `Scheduler` 构造函数 | `Scheduler` | `Scheduler` 析构 | 成员（值或 `unique_ptr`） | 进程全程 |
+| `Context` | `Engine` | `Engine` | `Engine` | 成员 | 进程全程 |
+| 模型参数 `at::Tensor` | `Model` 构造 | `Model`（其内部 `TensorImpl` 引用计数） | 随 `Model` | libtorch 自带 | 进程全程 |
+| KV 池 `at::Tensor` | `MHAKVCache` | 同左 | 同左 | 同上 | 进程全程 |
+| `page_table`、`token_pool` | `Engine` / `TableManager` | `Engine` | `Engine` | 同上 | 进程全程 |
+| `PendingReq` | `PrefillManager::add_one_req` | `PrefillManager::pending_` | 变成 `Req` 后 move 走 | 值（`std::vector`） | 从收到消息到 prefill 完成 |
+| **`Req`** | `PrefillAdder` | **`std::shared_ptr<Req>`**（见 4.2） | 最后一个持有者 | `shared_ptr` | 从 prefill 调度到结束/abort |
+| `Batch` | `PrefillManager`/`DecodeManager` | 调用栈 + `ForwardInput` | 迭代结束 | 值 | **一次迭代**（overlap 模式下横跨两次循环，见 4.4） |
+| `AttnMetadata` | `AttnBackend::prepare_metadata` | `Batch` | 随 `Batch` | `unique_ptr` | 同 `Batch` |
+| `CacheHandle` | `PrefixCache::match/insert` | `Req` | `Req` 析构前先 unlock | `shared_ptr<const>` | 同 `Req` |
+| `RadixNode` | `RadixPrefixCache` | 父节点 | `evict` | `unique_ptr` | 直到被驱逐 |
+| 消息对象 | 反序列化时 | 接收方 | 处理完 | 值 / `unique_ptr`（多态基类） | 一次处理 |
+| ZMQ socket | 各 `ZmqXxxQueue` | 该对象 | 析构 | 成员 | 进程全程 |
+
+### 4.2 `Req` 的所有权：为什么用 `shared_ptr`，而不是 `unique_ptr` 或裸指针
+
+原版 `Req` 同时出现在：`DecodeManager.running_reqs`（集合）、`Batch.reqs`（列表）、`finished_reqs`（集合）、`PendingReq.chunked_req`（引用）、overlap 模式下上一轮 `ForwardInput.batch`。**它们的生命周期并不嵌套**——尤其 overlap scheduling 下，一个已 `finished` 的 req 的资源要等到下一轮才释放，期间它还躺在上一轮的 `batch.reqs` 里（原版因此要有 `finished_reqs` 集合来防止 "free twice"，源码注释 `NOTE: overlap scheduling may make the request freed twice`）。
+
+**设计**：
+- `Req` 用 `std::shared_ptr<Req>`。引用计数的开销在 CPU 调度路径上（每步 ≤ 几百个 req）可以忽略。
+- **但"资源是否已释放"不依赖引用计数，而是显式状态机**。`Req` 内部有 `enum class State { Pending, Prefilling, Decoding, Finished, Freed }`，`free_req_resources(req)` 在 `Freed` 状态上调用会直接 `MINISGL_CHECK` 失败（debug）/ 静默忽略并记日志（release）。**这样 "double free" 变成一个可观测、可测试的状态转移错误，而不是靠 `finished_reqs` 集合侥幸躲过。**
+- `std::weak_ptr<Req>` 用于 `PendingReq.chunked_req`（避免 `PendingReq` 延长 `Req` 寿命）。
+
+> **替代方案（作为学习练习可以尝试）**：把 `Req` 放进 slab（`std::vector<Req>` + 稳定 index，类似原版的 `table_idx`），其他地方只存 `ReqId`。更接近 ECS 风格、缓存友好、天然无悬空指针。我没有选它作主方案，是因为 `shared_ptr` 版本与原版逻辑一对一，便于逐函数对照测试；等 Phase 7 之后如果想重构可以再换。
+
+### 4.3 `Req` 的字段与不变量
+
+```cpp
+struct Req {
+  // --- 构造后不变 ---
+  const uint64_t uid;
+  const int32_t  table_idx;                    // 在 page_table/token_pool 里的行号
+  const SamplingParams sampling;
+  const int64_t  output_len;                   // = max_tokens（已按 max_seq_len 裁剪）
+  // --- 随调度演进 ---
+  std::vector<int32_t> input_ids;              // CPU 侧 token 历史。原版是 pinned CPU tensor + torch.cat（O(n) 每步）
+                                               // C++ 用 vector + push_back（摊还 O(1)），更好
+  int64_t cached_len;
+  int64_t device_len;
+  CacheHandlePtr cache_handle;                 // 当前持有（已 lock）的 handle
+  State   state;
+
+  int64_t max_device_len() const { return initial_len_ + output_len; }
+  int64_t remain_len()  const { return max_device_len() - device_len; }
+  int64_t extend_len()  const { return device_len - cached_len; }
+  bool    can_decode()  const;                 // ChunkedReq 版本恒 false → 用 bool 字段 is_chunked_，不用继承
+  void    complete_one() { cached_len = device_len; device_len += 1; }
+};
+```
+
+**`ChunkedReq` 用继承还是标志位？** 原版用子类覆写 `can_decode` 和 `append_host`。C++ 里更合适的是 **一个 `bool is_chunked` 字段 + 在调用点分支**：`ChunkedReq` 与 `Req` 的数据完全相同，只是行为开关；继承会让 `shared_ptr<Req>` 的集合里混入不同动态类型，没有任何好处。
+
+**不变量（Debug 构建每步检查）**：`0 <= cached_len < device_len <= max_device_len`。
+
+### 4.4 GPU 内存与 CUDA 资源的所有权
+
+**原则：所有 GPU 内存都由 libtorch 的 caching allocator 管理，C++ 业务代码里不出现裸 `cudaMalloc`/`cudaFree`。** 例外只有两个（都封装成 RAII）：
+
+1. NCCL 对称内存（`ncclMemAlloc`/`ncclMemFree`，原版 `pynccl.cu` 已有）→ `class NcclSymmetricBuffer`，析构里 `ncclMemFree`。
+2. CUDA Graph 私有内存池 → 交给 `at::cuda::CUDAGraph`，其析构负责。
+
+**析构顺序是硬约束**，原版注释 `This must be called before freeing NCCL resources to prevent program hang`：CUDA Graph 必须在 NCCL communicator 之前销毁。C++ 里靠 **成员声明顺序**（成员按声明逆序析构）：在 `Engine` 里先声明 `comm_`，后声明 `graph_runner_`，并用 `static_assert`/注释把这个依赖写死；同时提供显式 `Engine::shutdown()` 做同样顺序，析构函数里调用并保证幂等。
+
+**pinned host memory**：原版每步 `torch.tensor(..., pin_memory=True)` 新建一次，依赖 caching host allocator。C++ 版 **预分配一组固定大小的 pinned staging buffer（ring）**，按"迭代号 mod 2"轮换（因为 overlap 下最多 2 个迭代在飞），避免每步 `cudaHostAlloc`。ring 深度必须 ≥ 在飞迭代数，写成常量并在 `Scheduler` 构造时 `static_assert`。
+
+**Overlap scheduling 的 stream 与事件**（原版 `scheduler.py` 的 `self.stream` 与 `engine.stream`）：
+- 两个 `c10::cuda::CUDAStream`：`meta_stream_`（调度/元数据准备）、`engine_stream_`（forward）。
+- `engine_stream_.wait_stream(meta_stream_)` ≙ 在 `meta_stream_` 上 `record(event)` + 在 `engine_stream_` 上 `wait(event)`。
+- `ForwardOutput` 含 `next_tokens_gpu`、`next_tokens_cpu`（pinned）、`copy_done_event`。`process_last_data` 里 `copy_done_event.synchronize()` 后才读 `next_tokens_cpu`。
+- **所有跨 stream 使用的张量**（`ForwardInput` 里的 `input_tuple`/`write_tuple`、`batch.positions`、`out_loc`）在 `engine_stream_` 上使用，但分配于 `meta_stream_`。caching allocator 按"分配时的 stream"回收，会在 `meta_stream_` 上认为已空闲而被复用。**必须对这些张量调用 `record_stream(engine_stream_)`**（`c10::cuda::CUDACachingAllocator::recordStream`）。原版源码注释 `For overlap scheduling, we also need to cache some other data to avoid IMA` 说的正是这个——在 Python 里靠"把张量留在 `ForwardInput` 里直到下一轮"来延长寿命，C++ 版要同时做到 **延寿 + `recordStream`**，缺一会出现间歇性 illegal memory access。这是 §11 风险表的 Top 3。
+
+### 4.5 `Context`：去掉全局变量
+
+原版 `core.py` 用模块级 `_GLOBAL_CTX`，层的 `forward` 里 `get_global_ctx()` 取 batch、attn_backend、kv_cache。C++ 版有三种做法：
+
+| 做法 | 评价 |
+|---|---|
+| 全局指针 `Context*` | 一比一，最省事；但隐藏依赖，单测要手动重置（原版 `test_cache_allocate.py` 里就有 `reset_global_ctx` fixture 来对付它） |
+| `thread_local Context*` | 稍好，多线程安全，但仍是隐式 |
+| **`forward(Context&, ...)` 显式传参（推荐）** | 每个层的 `forward` 签名多一个参数；所有依赖可见；无全局状态，可在同一进程里创建多个 Engine 做测试 |
+
+选第三种。`LLMModel::forward(Context&)` 的参数就是它。TP 的 `rank/size` 同理放在 `Context::tp`，不做全局 `get_tp_info()`。
+
+### 4.6 api_server 内的 `ReplyChannel`（线程安全的对象）
+
+原版 `FrontendManager` 的 `ack_map` / `event_map` 只在一个 asyncio 线程里访问，无需加锁。Drogon 是多 IO 线程的，所以：
+
+```cpp
+struct ReplyChannel {                         // 每个在途请求一个
+  std::mutex m;
+  std::deque<UserReply> q;
+  std::function<void()> wake;                 // 由 HTTP 线程在建立流时设置，ZMQ 线程在 push 后调用
+  bool closed = false;
+};
+class RequestTable {                          // uid -> shared_ptr<ReplyChannel>
+  std::shared_mutex mu_;                      // 读多写少：ZMQ 线程每个 reply 读；HTTP 线程在建/销时写
+  std::unordered_map<uint64_t, std::shared_ptr<ReplyChannel>> map_;
+};
+```
+
+- ZMQ 收线程：`shared_lock` 查表取 `shared_ptr` → 立即释放表锁 → 锁 channel 内 `m` push → 调 `wake`。**不在持表锁时调 `wake`**（避免回调里再进表导致的锁序问题）。
+- 客户端断连：Drogon 的流写入失败 / 连接关闭回调 → 从表里摘除并发 `AbortMsg`。因为 channel 是 `shared_ptr`，摘除后 ZMQ 线程手里还有的引用安全，后续 reply 被丢弃。
+- **`wake` 必须把写操作投递回该连接所属的 IO 线程**，不能在 ZMQ 线程里直接写 socket。Drogon 的底层 `trantor::EventLoop` 提供 `queueInLoop` 这类跨线程投递原语（我从其设计推断，**具体 API 名和用法需在实现前对照 v1.9.14 头文件确认**）。
+
+---
+
+## 5. 构建系统与 kernel 接入
+
+### 5.1 CMake 总体
+
+```
+cmake_minimum_required(VERSION 3.27)           # 我的取值依据：pod 是 3.31；CUDA_ARCHITECTURES=native 等特性在较新版本更稳。非硬性要求
+project(minisgl LANGUAGES CXX CUDA)
+set(CMAKE_CXX_STANDARD 20)                     # 原项目 kernel 就是 C++20；g++13 / nvcc 13 都支持
+set(CMAKE_CUDA_STANDARD 20)
+set(CMAKE_CUDA_ARCHITECTURES 80;86 CACHE STRING "")   # A10G=86；加 80 以便以后上 A100
+option(MINISGL_BUILD_GPU "Build L1/L2 (needs CUDA+libtorch)" ON)   # Mac 上 OFF，只编 L0
+```
+
+**Mac 开发体验**：`-DMINISGL_BUILD_GPU=OFF` 时不 `enable_language(CUDA)`、不 `find_package(Torch)`，只构建 `common/ message/ ipc/ radix/ sched_core/ tokenizer/ http/` 和 `tests/unit`。这条路径必须在 CI（哪怕是你手动）里常驻，防止 L0 悄悄依赖了 libtorch。
+
+### 5.2 链接 libtorch、NCCL
+
+```cmake
+# 用 pod 上现有的 pip torch 就行，不用另外下 libtorch zip —— 保证与 sgl_kernel/flashinfer 的 ABI 完全一致
+execute_process(COMMAND python3 -c "import torch.utils;print(torch.utils.cmake_prefix_path)" OUTPUT_VARIABLE TORCH_PREFIX ...)
+list(APPEND CMAKE_PREFIX_PATH ${TORCH_PREFIX})
+find_package(Torch REQUIRED)                    # 提供 torch / c10 / c10_cuda / torch_cuda
+# 注意：不链接 torch_python；我们是纯 C++ 进程
+```
+
+关键点：
+1. **ABI 必须和预编译的 sgl_kernel / flashinfer 完全一致**：同一个 torch 版本（pin 到 2.14.1+cu130）、`_GLIBCXX_USE_CXX11_ABI=1`（已确认 True）。不要自己另下载一个 libtorch zip，否则 `at::Tensor` 的 ABI 与 `sgl_kernel.so` 里的对不上。
+2. **NCCL**：不 `find_package(NCCL)`，而是读 `ldd libtorch_cuda.so` 解析出它实际依赖的 `libnccl.so.2` 路径并链接，再把头文件指向对应版本（pip 包 `nvidia/nccl/include`）。规避风险 #9。
+3. **CUDA 混合编译**：`.cu` 与 `.cpp` 分开放；`.cu` 文件只在 `kernels/` 目录里，通过窄 C++ 接口（`void store_kv(const at::Tensor&, ...)`）暴露，使 libtorch 头文件只需要被 nvcc 看到最小集合（`ATen/ATen.h` 对 nvcc 很慢；kernel `.cu` 里尽量只用 `data_ptr` + 标量，不 include torch 头）。
+4. `target_compile_options(... $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)`，沿用原版 `DEFAULT_CUDA_CFLAGS`。
+5. 运行时 RPATH：把 torch/lib、nccl/lib、cuda/lib64 设进 `INSTALL_RPATH`/`BUILD_RPATH`，避免依赖 `LD_LIBRARY_PATH`。
+
+### 5.3 外部 kernel 库的适配层（`src/kernels/external/`）
+
+**目标：所有"跟外部库参数顺序/ABI 打交道"的脏代码关在这一个目录里**，上层（`attention/`、`layers/`、`moe/`）只看到类型明确的 C++ 函数。
+
+#### (a) sgl_kernel（`TORCH_LIBRARY` 算子）
+
+```cpp
+// kernels/external/sgl_ops.h  —— 上层看到的接口
+namespace sgl_ops {
+void rmsnorm(at::Tensor& out, const at::Tensor& in, const at::Tensor& w, double eps, bool pdl);
+void fused_add_rmsnorm(at::Tensor& in, at::Tensor& residual, const at::Tensor& w, double eps, bool pdl);
+void silu_and_mul(at::Tensor& out, const at::Tensor& in);
+void rotary_embedding(/* positions, q, k, head_size, cos_sin_cache, is_neox */);
+at::Tensor flash_attn_fwd(/* 把 40 个参数的 fwd 收窄成 ~12 个有意义的参数 */);
+void topk_softmax(...);  void moe_align_block_size(...);  void moe_sum_reduce(...);
+at::Tensor top_p_sampling_from_probs(...);  /* etc. */
+}
+```
+
+实现里：
+
+```cpp
+static const c10::OperatorHandle& op() {
+  static auto h = c10::Dispatcher::singleton()
+      .findSchemaOrThrow("sgl_kernel::rmsnorm", /*overload_name=*/"").typed<void(at::Tensor&, ...)>();
+  return h;
+}
+```
+
+**加载**：启动时 `dlopen("<sgl_kernel_dir>/<arch>/common_ops.abi3.so", RTLD_NOW|RTLD_GLOBAL)`，目录选择逻辑复刻 `sgl_kernel/load_utils.py`（sm90→`sm90/`，其余→`sm100/`，A10G 走 `sm100/`，里面有 `sm_80` SASS）。`flash_ops.abi3.so` 同理。`dlopen` 触发 `TORCH_LIBRARY` 的静态初始化，算子注册进 Dispatcher。
+
+**启动自检（Phase 0 就写，后面全程受益）**：对每个用到的算子，用 `Dispatcher::findSchema(...)->schema()` 打印出的字符串与我们代码里硬编码的"期望 schema 字符串"比对，不一致 → 进程立刻退出并提示 pin 版本。这样 sgl_kernel 升级导致参数变化时，错误出现在启动第一秒，而不是在第 37 层 forward 时随机崩溃。
+
+#### (b) FlashInfer（tvm-ffi 模块）
+
+用 `tvm::ffi::Module::LoadFromFile(so_path)`（头文件 `tvm/ffi/extra/module.h`，pod 上已有 `tvm_ffi/include` 与 `libtvm_ffi.so`）得到模块，`GetFunction("plan")`、`GetFunction("paged_run")` 拿 `tvm::ffi::Function`。张量通过 `tvm::ffi::TensorView`（DLPack 的轻包装）传入，可以从 `at::Tensor` 零拷贝转换（`at::toDLPack` 或手工填 `DLTensor`）。
+
+**需要自己做的事**（相对 Python 的 `BatchPrefillWithPagedKVCacheWrapper`）：
+1. **选 `.so`**：按 `(backend="fa2", dtype_q, dtype_kv, dtype_o, idx_dtype, head_dim_qk, head_dim_vo, posenc, swa, logits_cap...)` 拼出和 `get_batch_prefill_uri` 相同的目录名，在 `flashinfer_jit_cache/providers/sm80/jit_cache/<uri>/<uri>.so` 查找。**如果预编译缓存里没有这个组合（例如 head_dim=96），C++ 版不做 JIT，直接报错并提示**（决定：不在 C++ 里实现 JIT，那等于重写 FlashInfer 的 Python 侧）。
+2. **复刻 `plan()` 的参数拼装**：这是工作量最大的一块——`plan` 的参数是一个长位置参数列表（`*args`，上面看到的最后几项有 `disable_split_kv`、`num_colocated_ctas`、`uniform_q_len`），参数个数与含义随 flashinfer 版本变化。**对策**：pin `flashinfer-python==0.7.1`；适配层里用一个 `struct FlashInferPlanArgs` 命名每个参数，`to_positional()` 里按 0.7.1 的顺序展开；加一个测试，把 Python 侧（monkeypatch `module.plan`）实际收到的参数列表 dump 下来，与 C++ 展开的列表逐项比对（golden test）。
+3. **workspace buffer 管理**：`float_workspace_buffer`（128MB）、`int_workspace_buffer`、pinned host workspace，由 `FlashInferBackend` 持有（RAII）。
+4. `plan()` 返回的 `plan_info` 是一个 `Array<int64>`，原样保存在 `FIMetadata` 里，传给 `run`。
+5. CUDA Graph 路径：`CUDAGraphBatchDecodeWithPagedKVCacheWrapper` 要求 `indptr_buffer`/`indices_buffer`/`last_page_len_buffer` 是**固定地址的 GPU 张量**。适配层里这三块 buffer 作为 `FICaptureData` 成员预分配，`plan()` 把内容写进去，`run()` 在 graph 里读它们。
+
+**这个适配层的工作量不小**（估计 500–800 行 + 对照测试），并且是整个项目里"最不像学习系统设计、最像在对付别人 ABI"的部分。因此 **主线策略是：先用 `fa`（sgl_kernel 的 `fwd`，一个算子搞定）跑通全流程，`fi` 放到后面**（见 §9 Phase 4）。`fa` 的适配只是把 40 参数的 `fwd` 收窄，比 FlashInfer 的 `plan/run` 简单一个量级。
+
+#### (c) `trtllm` backend
+
+走的是 `flashinfer.decode.trtllm_batch_decode_with_kv_cache`，即 FlashInfer 的 trtllm-gen 模块，**需要 sm100**。A10G 上无法验证。设计上保留抽象（注册表里有条目，`AttnBackend` 实现骨架），**但将它标为"仅编译、不测试"**，在文档和 `--help` 里明确写出。是否实现留给你拿到 B200 机器后决定。
+
+### 5.4 依赖管理
+
+| 依赖 | 版本（pin） | 获取方式 | 备注 |
+|---|---|---|---|
+| libtorch | 2.14.1+cu130 | pod 上的 pip 包 | 与预编译 kernel ABI 绑定 |
+| sgl_kernel | 0.4.9 | pip，运行时 dlopen 其 `.so` | schema 自检 |
+| flashinfer | 0.7.1 | pip（`flashinfer-jit-cache`），运行时 dlopen | plan 参数 golden test |
+| tvm-ffi | 0.1.11 (pod) | pip 包里的 `include/` + `libtvm_ffi.so` | 原项目 kernel 已在用 |
+| libzmq | 4.3.5 | 系统或 FetchContent | pod 只有 C 头文件 |
+| cppzmq | v4.11.0 | FetchContent | header-only |
+| msgpack-c | cpp-9.0.0 | FetchContent | 用 `msgpack-cxx` header-only |
+| nlohmann/json | v3.12.0 | FetchContent | config.json、chat messages |
+| tokenizers-cpp | `main`(2026-05) | FetchContent + cargo | 需要 Rust（pod 有 cargo） |
+| minja | commit pin | FetchContent | 渲染 chat template |
+| Drogon | v1.9.14 | FetchContent / vcpkg | 见 §6.1 |
+| GoogleTest | v1.15+ | FetchContent | |
+
+**`sgl_kernel` / `flashinfer` 不通过 CMake 链接**，所以 `CMakeLists.txt` 里没有它们；它们是 **运行时依赖**，位置由环境变量或 `--kernel-lib-dir` 提供，启动时 `dlopen`。这样构建不依赖 Python 环境的目录结构，唯一例外是 `find_package(Torch)` 需要知道 torch 的路径。
+
+### 5.5 MoE：唯一没有现成 kernel 的地方
+
+原版 `fused_experts_impl` 的流程：`topk_softmax` → `moe_align_block_size`（这两个 sgl_kernel 有）→ **`fused_moe_kernel_triton` ×2（Triton，无 C++ 版）** → `silu_and_mul`（有）→ `moe_sum_reduce`（sgl_kernel 有 `moe_sum_reduce`，原版用的是自己的 Triton 版，可替换）。
+
+| 选项 | 做法 | 优点 | 缺点 |
+|---|---|---|---|
+| A. 链接 sgl_kernel 里的 CUTLASS grouped GEMM | 仅限 FP8/FP4/w4a8 等量化路径（`cutlass_w4a8_moe_mm` 之类），**bf16 的 `fused_moe` 不在 sgl_kernel** | 性能好 | 对 bf16 Qwen3-MoE 不适用，已核实 |
+| **B. libtorch 参考实现：按 expert 循环 `at::mm` 或 `at::bmm` + `index_select`/`index_add_`** | 用 `moe_align_block_size` 的结果分组，每 expert 做两次 GEMM | 零 kernel、能正确运行、易写；**足以支撑学习与正确性测试** | 慢 10×+（小 batch 时 launch bound，且不能用 CUDA Graph 捕获——因为每 expert 的 token 数是动态的，需要 D2H 同步） |
+| C. 把原版 Triton kernel AOT 编译成 cubin，C++ 里 `cuModuleLoad`/`cuLaunchKernel` | 用 `triton.compile` 预编译固定若干 `(BLOCK_M,N,K,dtype)` 配置到 `.cubin`，C++ 用 driver API 启动 | 性能与原版相同 | 需要 Python 构建步骤；配置组合要预先枚举；调试困难 |
+
+**决定**：默认走 **B** 并把 MoE 放到最后一个阶段；`MoeBackend` 抽象让 C 可以后加（`--moe-backend triton-aot`）而不动其他代码。**Qwen3-MoE 在 B 实现下不参与 CUDA Graph**，需要在 `GraphRunner::can_use_cuda_graph` 里加 `!model.is_moe()` 的条件，并在文档里写明这是已知性能回退。
+
+另外：A10G 23GB 本来也跑不动 Qwen3-30B-A3B（bf16 ≈ 60GB，4 卡 TP 每卡 15GB+KV 勉强）。MoE 的验证模型选 `Qwen/Qwen3-30B-A3B` 做 TP=4 烟测，或用 `--dummy-weight` + 缩小层数/专家数的自定义 config 做正确性对拍（见 §10）。
+
+---
+
+## 6. 多进程 / 多线程细节
+
+### 6.1 API Server：选 Drogon（理由 + 备选）
+
+需求：多连接并发、**SSE 流式写出**、客户端断连检测（取消生成）、JSON 解析、能同时收发 ZMQ。
+
+| 候选 | 流式/SSE | 并发模型 | 取舍 |
+|---|---|---|---|
+| **Drogon (v1.9.14)** | ✔ `HttpResponse::newAsyncStreamResponse(callback)` + `ResponseStream::send()/close()`（已核实头文件） | 多 IO 线程 × epoll 事件循环（`trantor::EventLoop`），支持 C++20 coroutine | **推荐**。是最完整的"服务器框架"，学习价值高（事件循环、线程亲和、`queueInLoop` 跨线程投递），有断连回调 |
+| Boost.Beast | ✔（手写 chunked） | 你自己搭 `io_context` | 最灵活但样板代码多；它是库不是框架，适合当第二个练习项目 |
+| cpp-httplib | ✔（`set_chunked_content_provider`） | **每连接一个阻塞线程** | 最简单，几十行起步；但线程模型简陋，长连接 SSE × 数百并发会耗线程，不利于"学习并发"的目标 |
+| Crow / oat++ | 部分 | 一般 | 生态与维护度不如 Drogon |
+
+**推荐 Drogon 的理由，按对你的目标的相关性排序**：(1) 事件循环 + 跨线程投递是本项目要学的并发模型，Drogon 把它暴露得很清楚；(2) 流式 API 与断连处理现成；(3) 活跃维护（最新 v1.9.14，2026-10）；(4) FetchContent 可构建。
+**风险**：Drogon 依赖 `trantor`、`jsoncpp`、`openssl`、`zlib`、`uuid`——pod 上已有 `jsoncpp`/`openssl`/`uuid` 头文件，应不需要额外 apt（pod 里是 root，且 apt 可用性我没测，Phase 0 验证）。**Drogon 自带 `Json::Value`（jsoncpp）**，而项目其他地方用 nlohmann::json——两套 JSON 并存，约定：**HTTP 层边界处用 jsoncpp 解析请求并立刻转成内部 struct，内部一律 nlohmann/自定义 struct**。
+
+**HTTP 线程模型**：Drogon IO 线程 N=2~4（HTTP 连接、SSE 写出）。另起 1 个独立 `std::thread` 作 **ZMQ 线程**：阻塞 `recv` 从 frontend PULL 收 `BatchFrontendMsg`，经 `RequestTable` 分发。ZMQ socket **不是线程安全的**，规则：**每个 socket 只被一个线程使用**。发往 tokenizer 的 PUSH socket 会被多个 IO 线程调用 → 方案：IO 线程把序列化好的 bytes 推入一个 MPSC 队列（`moodycamel::ConcurrentQueue` 或 mutex+deque），由 ZMQ 线程在其 poll 循环里一并 `send`（用 `zmq_poll` + 一个 `inproc://` PAIR socket 作唤醒），**这样所有 ZMQ socket 都只在 ZMQ 线程内使用**。
+
+**端点**：`POST /v1/chat/completions`（stream / non-stream）、`GET /v1/models`、`/v1` 健康检查、`POST /generate`（原版保留）。请求体字段与原版 `OpenAICompletionRequest` 一致（`messages`/`prompt`/`max_tokens`/`temperature`/`top_k`/`top_p`/`stream`/`ignore_eos`）。原版里 `n`、`stop`、`presence_penalty`、`frequency_penalty` 是被接收但**被忽略**的，C++ 版保持"接受并忽略"，不新增语义。
+
+### 6.2 进程启动与生命周期（`launch_server` 的 C++ 版）
+
+原版用 `multiprocessing.spawn`。C++ 版：launcher 进程 `fork()`+`execv()` 自己的其他可执行文件（**不要只 `fork()` 不 `exec`**：fork 之后子进程里已初始化过的 CUDA context/ZMQ context/线程都是不可用状态，且 libtorch 内部线程不 fork-safe。必须 `exec` 干净启动）。
+
+```
+launcher  ─exec→ minisgl_scheduler --rank 0 --world 4 ...
+          ─exec→ minisgl_scheduler --rank 1 ...   (×world)
+          ─exec→ minisgl_tokenizer --id 0 --role detokenizer (+ --role tokenizer ×N)
+          ─自己→ api_server（主进程，原版也是主进程跑 uvicorn）
+```
+
+- **就绪握手**（对应原版 `ack_queue`）：用一个 `ipc://` 的 PULL socket 作 ready channel，每个子进程 ready 后 PUSH 一条 `"<role> ready"`；launcher 等到 `N+2` 条（1 个 rank0 scheduler + 1 detok + N tokenizer）。**加超时**（原版 `ack_queue.get()` 无超时，一个子进程启动失败会让 launcher 永远挂住）：超时则杀掉全部子进程并报告哪个角色没就绪。
+- **子进程监控**：launcher 主线程 `waitpid(-1)` 循环（或 `signalfd`/`pidfd`）；任何子进程异常退出 → 向其余进程发 `SIGTERM` → 等待 → `SIGKILL`。TP 里一个 rank 死了其他 rank 会卡在 NCCL 里，**必须由 launcher 兜底杀掉**。
+- 每个子进程设置 `prctl(PR_SET_PDEATHSIG, SIGTERM)`，launcher 被 `kill -9` 时子进程不残留。
+- **优雅退出**：`SIGINT/SIGTERM` 处理函数里只设置 `std::atomic<bool> g_stop` 并（对 scheduler）往自己的 ZMQ 唤醒；主循环检查到后走 `shutdown()`（`cudaDeviceSynchronize` → barrier → 先销毁 CUDA graph → 再销毁 NCCL comm → `unlink` ipc socket 文件）。信号处理函数里**不做任何非 async-signal-safe 的事**。
+
+### 6.3 Scheduler 内部：ZMQ 与 TP 同步
+
+#### 线程模型
+
+scheduler 进程是 **单业务线程**：主循环 `overlap_loop` 在一个线程里，与原版相同。**不要**为"收消息"另起线程——原版是在主循环里 `poll(timeout=0)` 非阻塞取干净再处理，这保证了"每轮看到的消息集合"在各 rank 间可以确定性对齐。引入收消息线程会让"本轮包含哪些消息"变成与时序相关，破坏 TP 一致性。
+
+#### 消息接收的 TP 一致性（原版最精巧的一段，必须逐行保留语义）
+
+```
+rank0:                                          rank i>0:
+  [blocking 时] raw = PULL.recv()                [blocking 时] msg = SUB.recv()   ← 与 rank0 的 PUB 配对
+                PUB.send(raw); decode(raw)
+  pending = []
+  while PULL.poll(0): pending.append(PULL.recv())
+  broadcast_cpu(n = len(pending))  ─────────►   n = broadcast_cpu(root=0)
+  for raw in pending:                           for _ in range(n): msg = SUB.recv()
+      PUB.send(raw); decode(raw)
+```
+
+即：**阻塞路径**上，rank0 收到一条就立刻 PUB，其他 rank 阻塞在 SUB 上等它；**非阻塞路径**上，rank0 先把"这一轮要发几条"通过 CPU 集合通信告诉所有 rank，其他 rank 再精确收那么多条。这样避免了 SUB 侧 `poll(0)` 因为 PUB/SUB 传输延迟而看到不同条数。
+
+> ⚠ **PUB/SUB 的"慢加入者"问题**：ZMQ PUB/SUB 在 SUB 连接尚未建立时发出的消息会被丢弃。原版靠 "rank0 在所有 rank ready（`sync_all_ranks`）之后才对外 ack" 来规避。C++ 版保留这个顺序：`Scheduler` 构造 → 全体 barrier → rank0 才向 launcher 报告 ready。
+
+**CPU 侧集合通信的实现选择**（取代 `torch.distributed` 的 gloo group）：
+
+| 方案 | 说明 |
+|---|---|
+| a. libtorch 的 `ProcessGroupGloo` | 与原版一一对应；需确认 pip torch 带 gloo 后端（Phase 0 验证） |
+| **b. `c10d::TCPStore`（推荐起步）** | libtorch 自带，API 极小：`set/get/add/wait`。barrier = `add("bar_k", 1)` 后 `wait` 到计数 == world；broadcast 小整数 = rank0 `set("bc_k", n)`，其余 `get`。用单调递增的 key 后缀 `k` 避免复用。延迟约 100µs 级，对"每个调度循环一次"可以接受（但要注意：**空闲时每轮循环都会 broadcast**；原版也是如此，blocking 路径除外） |
+| c. 自己用 ZMQ REQ/REP 搭 | 不推荐，重造轮子 |
+| d. 用 NCCL 本身 broadcast 一个 GPU int | 会把 CPU 调度与 GPU stream 耦合，与 overlap 冲突；原版明确用 CPU 组就是为了避免这个 |
+
+起步用 (b)；若测得延迟明显高于 gloo，再评估 (a)。**把它抽象成 `CpuComm` 接口（`barrier()`、`broadcast_i64(root, value)`、`broadcast_bytes`、`all_reduce_min_i64`）**，实现可替换，这也是 `DistributedImpl` 的又一个应用。
+
+#### Overlap 主循环（对照原版 `overlap_loop`）
+
+```
+loop(last_data):
+  blocking = !(last_data || prefill.runnable || decode.runnable)
+  for msg in receive_msg(blocking): process_one_msg(msg)
+  forward_input = schedule_next_batch()         # 在 meta_stream 上准备元数据
+  ongoing = null
+  if forward_input:
+      engine_stream.wait(meta_stream.record_event())
+      with engine_stream: ongoing = (forward_input, forward(forward_input))   # 异步入队，立刻返回
+  process_last_data(last_data)                   # CPU 处理上一轮结果：同步 copy_done_event、free req、发 reply
+  return ongoing
+```
+
+CPU 在 GPU 跑第 t 轮的同时处理第 t-1 轮的结果。**这里没有线程并发，纯靠 CUDA 异步性实现 overlap**，所以 C++ 版同样不需要锁。
+
+### 6.4 TP 间 NCCL
+
+- 初始化：rank0 `ncclGetUniqueId` → 经 CPU 通信 broadcast 128 字节 → 各 rank `ncclCommInitRank`。
+- 两个实现（`DistributedImpl`）：
+  - `NcclDirectImpl`：沿用原版 `pynccl.cu` 的"对称内存 + `NCCL_WIN_COLL_SYMMETRIC` window register"优化路径（小于 `max_bytes` 的 all-reduce 先拷进对称缓冲）。**`ncclCommWindowRegister` + `NCCL_WIN_COLL_SYMMETRIC` 是较新的 NCCL API（原版 vendored 了 `nccl227.h`，暗示 ≥2.27，我未核实具体门槛），且是否在 A10G/PCIe 上带来收益未知**，设计上提供开关 `use_symmetric_buffer`，默认关；Phase 3 只实现最朴素的 `ncclAllReduce`，对称内存作为 Phase 8 可选优化。
+  - `C10dImpl`：`c10d::ProcessGroupNCCL` + `allreduce`。作为正确性对照与回退。
+- **所有 NCCL 调用都在 `engine_stream_` 上**，集合通信的"所有 rank 必须以相同顺序调用"这一约束由 §1.2 的确定性保证。
+- **NCCL 与 CUDA Graph**：graph 里捕获 all-reduce 要求 `NCCL_...` 没有触发动态分配；原版已验证可行（pynccl + graph）。C++ 版的 `ncclCommInitRank` 必须在 capture 之前完成，且 capture 期间不能 `ncclCommInitRank`。
+
+### 6.5 Tokenizer / Detokenizer
+
+- **Tokenize**：`tokenizers-cpp` 的 `FromBlobJSON(tokenizer.json)`；**Chat template**：从 `tokenizer_config.json` 取 `chat_template` 字符串（部分 Mistral 模型在 `chat_template.json` 里，复刻 `load_tokenizer` 的兜底），用 **minja** 渲染；`bos_token`/`eos_token` 也要从 tokenizer_config 取并传给 minja。
+  - ⚠ **minja 只支持 Jinja 子集**（已核实：缺大部分 filter、无 `{% raw %}`/`{% block %}`/`{% include %}`/tuple/无 else 的 if 表达式）。Qwen2.5/Qwen3/Llama-3 的 template 在 llama.cpp 里已经用 minja 验证过可用；Mistral 的需要实测。**风险缓解**：Phase 5 里把 4 个目标模型的 chat_template 渲染结果与 `transformers.apply_chat_template` 逐字符对拍；对不上的模型，退路是在 `tokenizer_config` 里为该模型内置一个手写 C++ 渲染函数（Qwen/Llama 的 ChatML 格式很简单）。
+  - `tokenizers-cpp` 的 `Encode` 返回 `vector<int32_t>`，正合需要；**注意 HF 的 `encode(prompt)` 默认 `add_special_tokens=True`**，而 chat template 渲染出的文本已包含 BOS，原版（`tokenizer.encode(prompt)`）的行为是：对已含 BOS 文本再加一次 BOS，是否发生取决于具体 tokenizer 配置。C++ 版必须逐模型对拍 token ids，这是 Phase 5 的验收项。
+- **Detokenize**：把 `DetokenizeManager` 的增量解码算法（`read_offset`/`surr_offset`/`sent_offset` + `find_printable_text` + CJK 判断）原样移植。**UTF-8 处理**：Python 的 `str` 是码点序列，`len(new_text)`、`new_text.endswith("�")` 都是按码点；C++ 的 `std::string` 是字节序列。**必须在 detokenizer 里按 UTF-8 码点操作**（写一个小的 `utf8_len / utf8_slice` 工具），否则中文会在流式输出里被截断出乱码。这是个高概率 bug 点，单测用中文/emoji/代理对覆盖。
+  - `tokenizers-cpp` 的 `Decode` 接口只有单条；`batch_decode` 在 C++ 里变成循环。
+- tokenizer 进程是单线程循环（与原版相同）；多个 tokenizer 进程提供并行度。
+
+### 6.6 Shell 模式
+
+原版：同进程内跑 asyncio + `prompt_toolkit`。C++ 版：`minisgl_shell` 可执行文件，复用 api_server 的 `FrontendManager` 逻辑（不走 HTTP，直接用 `RequestTable` + ZMQ 线程），主线程 `std::getline`（可选 `linenoise` / `replxx` 提供历史与补全，非必要）。保持 `/reset`、`/exit`，聊天历史 `vector<pair<string,string>>`，`max_running_req=1`、`cuda_graph_max_bs=1`、静音日志（与原版 shell 参数一致）。Ctrl-D 退出时，launcher 负责清理所有子进程。
+
+---
+
+## 7. 消息序列化
+
+### 7.1 原版做了什么
+
+`serialize_type()` 反射 `obj.__dict__`，把每个 dataclass 变成带 `"__type__": "<类名>"` 的 dict，嵌套 list/dict 递归；`torch.Tensor`（仅 1D）变成 `{"__type__":"Tensor","buffer":<bytes>,"dtype":"torch.int32"}`；再整体 `msgpack.packb`。反序列化时用 `globals()` 里的类名→类映射重新构造。**这是一个"自描述、跨类型、可嵌套（BatchXxxMsg 里套 XxxMsg）"的协议。**
+
+### 7.2 C++ 版：两层设计
+
+**线格式（wire format）保持与原版相同**：同样的 msgpack map、同样的 `"__type__"` 键、同样的字段名。这样带来一个非常有价值的性质：**Python 版和 C++ 版的进程可以互相通信**（例如 C++ scheduler + Python tokenizer，或反过来），可以逐个进程替换，大幅降低调试难度。这是一个明确要保留的**跨语言兼容性约束**，并成为集成测试的一部分。
+
+**序列化的 C++ 实现**：不用外部反射库，也不用宏魔法生成虚函数，用 **"字段表 + 模板遍历" 的轻量静态反射**：
+
+```cpp
+// message/reflect.h  —— 设计示意
+template <class T> struct Fields;             // 每个消息类型特化，返回 tuple<Field<T,M>...>
+
+struct UserMsg { uint64_t uid; std::vector<int32_t> input_ids; SamplingParams sampling_params; };
+
+template <> struct Fields<UserMsg> {
+  static constexpr auto get() {
+    return std::tuple{ field("uid", &UserMsg::uid),
+                       field("input_ids", &UserMsg::input_ids),
+                       field("sampling_params", &UserMsg::sampling_params) };
+  }
+  static constexpr std::string_view type_name = "UserMsg";
+};
+// 或用一个宏 MINISGL_MSG(UserMsg, uid, input_ids, sampling_params) 展开上面这段，减少样板
+```
+
+- `pack(Packer&, const T&)`：对 `Fields<T>::get()` 做 `std::apply` 逐字段 `pack(name)` + `pack(value)`，并在最前写 `__type__`。标量/`string`/`bool`/`vector<T>`/`optional<T>`/`variant`（用于 `text: string | list<map<string,string>>`）各有重载。
+- `unpack`：先 `msgpack::unpack` 成 `msgpack::object`（零拷贝视图），按 `__type__` 查 **类型注册表** 决定调哪个 `from_obj`。
+
+**多态与 `Batch*Msg` 嵌套**：
+
+```cpp
+using BackendMsg = std::variant<UserMsg, AbortBackendMsg, ExitMsg, BatchBackendMsg>;
+struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 box 一层（std::vector<variant<...>> 允许不完整类型）
+```
+
+**选 `std::variant` 还是 `unique_ptr<BaseMsg>` + 虚函数？** → **`std::variant`**。理由：(1) 消息集合是**封闭的**（4 个 backend 消息 + 3 个 tokenizer 消息 + 2 个 frontend 消息，加新消息是极罕见操作）；(2) 值语义，无堆分配/所有权问题；(3) `std::visit` 比 `dynamic_cast` 链清晰且穷尽性由编译器检查（原版 `_process_one_msg` 里的 `isinstance` 链最后有个 `else: raise NotImplementedError`，variant 可以在编译期保证不漏）。
+
+> 与"易于扩展"的关系：模型 / attention / cache / MoE 是**开放集合**（用户会加），所以用基类+注册表；消息是**封闭集合**，用 variant。这是一个有意的区分，不是不一致。
+
+**新增一种消息的改动清单**：(1) 定义 struct（1 处）；(2) `MINISGL_MSG(...)` 字段表（同处，1 行）；(3) 把它加进对应的 `using XxxMsg = std::variant<...>`（1 处）；(4) 在消费方的 `std::visit` 里加分支（编译器强制，漏了就报错）。共 3 处声明 + 编译期强制的处理分支。
+
+**Tensor 字段**：原版允许 `UserMsg.input_ids` 是 1D CPU `torch.Tensor`。C++ 版用 `std::vector<int32_t>`（L0 里没有 `at::Tensor`），线格式里仍编码为 `{"__type__":"Tensor","buffer":<bin>,"dtype":"torch.int32"}` 以兼容 Python 端。dtype 目前只用到 int32，实现时只支持 `int32`/`int64`，其他 dtype 报错。**字节序：假定小端（x86/ARM64 均是），在 `Tensor` 解码处 `static_assert(std::endian::native == std::endian::little)`。**
+
+**`SamplingParams` 的跨语言一致性**：`temperature:float`、`top_k:int`、`top_p:float`、`ignore_eos:bool`、`max_tokens:int`。浮点用 msgpack `float64` 编码（Python 的 `float` 是 double）；C++ 内部用 `float` 还是 `double` 要明确——**用 `double` 保持逐位一致**，采样时再 cast 为 float。
+
+**健壮性**：反序列化来自**本机其他进程**，不是不可信输入，但仍要：未知 `__type__` → 抛异常并记日志（不 crash 整个 scheduler，但要丢弃该条并告警——**注意 TP 下一个 rank 丢弃而另一个没丢会导致 rank 间不一致**，所以对"解码失败"的策略是 fail-fast 整个进程组，而不是容错继续）；字段缺失 → 报错；多余字段 → 忽略（前向兼容）。
+
+---
+
+## 8. 并发与资源管理的规则清单（给自己看的 checklist）
+
+学习目标之一是 C++ 并发/资源管理，这里把规则集中写出来，实现时逐条核对：
+
+1. **每个 ZMQ socket 只属于一个线程**；跨线程用队列 + `inproc` 唤醒。`zmq::context_t` 进程级单例，析构顺序：所有 socket 先 `close()`（`ZMQ_LINGER=0`，否则 `context.shutdown()`/析构可能无限期阻塞等待未送出的消息），最后才析构 context。
+2. **RAII 一切**：`CudaEvent`、`CudaStreamGuard`、`NcclComm`、`NcclSymmetricBuffer`、`PinnedBuffer`、`IpcSocketFile`（析构 `unlink`）、`ChildProcess`（析构 `kill+waitpid`）。**不使用裸 `new/delete`**，不使用 `malloc/free`（除了对接 C API 的包装类内部）。
+3. **调度路径禁止非确定性容器迭代**（`unordered_*`、按指针排序）。有一个 clang-tidy 自定义检查或 `grep` 的 CI 规则：`src/sched_core/`、`src/scheduler/` 下禁用 `unordered_`。
+4. **跨 stream 张量必须 `recordStream`**，并有单测：用 `compute-sanitizer --tool memcheck` + 构造性地让 allocator 立刻复用块来触发。
+5. **析构顺序即依赖顺序**：成员按"被依赖者在前"声明；`Engine` 里 `comm_` → `kv_cache_`/`model_` → `graph_runner_`。
+6. **`std::shared_ptr` 不做循环引用**：`Req → CacheHandle → RadixNode*`（裸指针，不拥有），`PendingReq → weak_ptr<Req>`。
+7. **锁**：scheduler 进程内**零互斥锁**（单业务线程）；api_server 内只有 `RequestTable::mu_`（shared_mutex）和每个 `ReplyChannel::m`，锁序固定：表锁 → 释放 → channel 锁，**不嵌套**。
+8. **信号**：只在 handler 里设 `std::atomic<bool>` / 写 self-pipe。
+9. **fork 之后必须 exec**；不在 fork 后的子进程里初始化 CUDA 或使用父进程的 ZMQ context。
+10. **所有 `cudaError_t`/`ncclResult_t`/`zmq` 返回值都经 `MINISGL_CHECK`**，失败时带 `file:line` 与错误字符串终止进程（TP 下"一个 rank 继续跑另一个挂了"比"全体崩溃"更糟）。
+11. **Sanitizer 构建**：`-DMINISGL_SANITIZE=address,undefined`（L0 在 Mac 上就能跑）、`thread`（api_server 的多线程部分，单独构建，不与 CUDA 混用）；GPU 侧用 `compute-sanitizer`。
+
+---
+
+## 9. 分阶段实现计划
+
+> 每个阶段结束时 **必须能独立演示并通过其验收**。顺序原则：**先把"最容易证伪的风险"前置（Phase 0），再按"功能由简到繁"推进，并且每加一个功能都有 Python 版可对拍。**
+> 在 Mac 上能做的标注 `[Mac]`，需要 pod 的标注 `[Pod]`。
+
+### Phase 0 — 可行性 spike（不写产品代码，写一次性验证程序）`[Pod]`
+
+目的：在投入大量工作前，把§0 里"文档推断但未实测"的风险逐个证伪。每项产出一个 pass/fail 记录写进 `docs/spikes.md`。
+
+| Spike | 验收 |
+|---|---|
+| S1. 纯 C++ 可执行文件 `dlopen` sgl_kernel 的 `sm100/common_ops.abi3.so`（A10G），用 Dispatcher 调 `rmsnorm`，结果与 Python 一致 | 不报 `PyModule_Create2` 未定义；数值一致（允许 1e-3） |
+| S2. 同上调 `flash_ops.abi3.so` 的 `fwd` 做一个小 decode，**确认 sm_86 上 FA3 可运行** | 与 `torch.nn.functional.scaled_dot_product_attention` 对拍通过。**若失败：`fa` 在 A10G 上不可测，主线改为 `fi`，Phase 4 与 Phase 3 对调** |
+| S3. `tvm::ffi::Module::LoadFromFile` 加载 FlashInfer 的 `batch_decode...so`，成功调用 `plan` 并 `run` | 输出与 Python FlashInfer wrapper 对拍通过 |
+| S4. c10d：`TCPStore` + `ProcessGroupNCCL` 在 4 进程间做 all-reduce；确认 pip libtorch 是否带 gloo | 记录结论，决定 §6.3 选 (a) 还是 (b) |
+| S5. FetchContent 构建 Drogon / cppzmq / msgpack / tokenizers-cpp / minja，**在 pod 上**能一次 `cmake --build` 成功 | 通过；记录是否需要 apt 装额外包 |
+| S6. `at::cuda::CUDAGraph` 捕获一个包含 NCCL all-reduce 的函数 | 4 卡 replay 结果正确 |
+
+**Phase 0 的产出直接决定后续路线**，如果 S1 失败（无法在无 Python 进程里 dlopen），备选是：提供 stub 的 `PyModule_Create2`；再不行，只能嵌入 Python（违背决策 #1，需要回来找你商量）。
+
+### Phase 1 — L0 基础设施 + 消息 + IPC `[Mac]`
+
+内容：`common/`（Registry、Logger、Env、Check）、`message/`（字段表序列化）、`ipc/`（ZMQ 封装）、CMake 骨架（`MINISGL_BUILD_GPU=OFF`）、gtest。
+验收：
+- 序列化往返测试：全部消息类型 ×（空/大/中文/嵌套 Batch）。
+- **跨语言互通测试**：Python 版 `serialize_type` + `msgpack.packb` 产出的字节，C++ 能解；反之亦然（golden 文件 + 一个 Python↔C++ 的 ZMQ 回环）。
+- ZMQ PUSH/PULL、PUB/SUB 封装通过多线程压测（TSan 干净）。
+
+### Phase 2 — radix cache + 调度核心（纯逻辑）`[Mac]`
+
+内容：`radix/`（RadixPrefixCache、NaivePrefixCache）、`sched_core/`（TableManager、CacheManager 的 CPU 侧 free list、PrefillManager/PrefillAdder、DecodeManager）。**不碰 GPU。**
+验收：
+- **与 Python 版逐操作对拍**：写一个 Python 脚本在原版 `RadixPrefixCache`（CPU tensor 即可跑）上生成随机操作序列（match/insert/lock/unlock/evict，page_size ∈ {1,16,64}）及每步状态快照，导出 JSON；C++ 回放并逐步比对 `size_info`、`match` 长度、`evict` 的槽位集合。**驱逐顺序因 timestamp 改成逻辑时钟可能与 Python 不同**，对拍时对 evict 只比较"集合"和"顺序满足 LRU 约束"，不比较顺序全等，并在测试注释说明原因。
+- 移植原版 `tests/core/test_cache_allocate.py` 全部用例。
+- 属性测试：随机 N 万步后 `check_integrity` 成立（`free + cache == total`，无重叠槽位）。
+- ASan/UBSan 干净。
+
+### Phase 3 — 单进程单 GPU：加载权重 + 非图 decode（Llama/Qwen2.5 dense，`fa` 或 `fi`，取决于 S2/S3）`[Pod]`
+
+内容：`kernels/external` 适配层（sgl_ops）、`core/`、`kvcache/MHAKVCache` + `store_kv`/`indexing` kernel（复用原版 `.cu`）、`layers/`、`models/`（先 Qwen2.5-0.5B）、safetensors loader、`Engine`（无 graph、无 TP）、`Sampler`、一个最小 driver（进程内直接给 token ids 调 `Engine`，不经过任何 ZMQ）。**此时 prefill 先做整段一次性（不 chunk、不 radix），decode 用 naive cache。**
+验收：
+- **Logits 对拍**：同一 prompt，prefill 后最后位置的 logits 与 Python 版（`--dummy-weight` 不行，要真权重）`max_abs_diff < 1e-2`（bf16），top-1 一致。
+- **Greedy 生成对拍**：Qwen2.5-0.5B，20 个 prompt × 64 token，C++ 与 Python 版输出 token 序列**完全一致**（贪心采样 + 同一 attention backend + 同 dtype 应逐 token 相同；若发现不一致，先查 kernel 非确定性再查自己代码）。
+- 显存：`compute-sanitizer --tool memcheck` 跑一次完整生成无报错。
+
+### Phase 4 — 另一个 attention backend + hybrid `[Pod]`
+
+内容：实现 `fa` 与 `fi` 中尚未做的那个（§5.3 (b) 的 plan 适配层），`HybridBackend`，`--attn` 解析与 `adjust_config`。
+验收：`fa`、`fi`、`fa,fi`、`fi,fa` 四种配置，Phase 3 的 greedy 对拍全部通过；FlashInfer `plan` 参数 golden test 通过。
+
+### Phase 5 — 多进程骨架：tokenizer / detokenizer / scheduler(单 rank) / launcher / 最简 HTTP `[Pod]`
+
+内容：`tokenizer/`（tokenizers-cpp + minja + 增量 detok）、`scheduler/` 主循环（**先 `normal_loop`，不 overlap**）、`apps/` 全部可执行文件、launcher 的 fork/exec/ready/监控、api_server（先非流式 `/v1/chat/completions`）。
+验收：
+- Chat template 渲染与 `transformers.apply_chat_template` 对拍（Qwen2.5、Qwen3、Llama-3、Mistral 各 ≥10 条含 system/多轮的 case）；**token ids 完全相同**。
+- Detokenizer 中英混合、emoji 的流式输出拼接后 == 一次性 decode 的结果。
+- `curl` 一个请求返回正确文本；Python `openai` SDK 能调通。
+- kill 任一子进程后 launcher 在 5 秒内清理所有进程且无残留 `/tmp/minisgl_*` socket。
+
+### Phase 6 — Radix cache 接入 + Chunked Prefill + page size `[Pod]`
+
+内容：`CacheManager` 与 GPU 页表对接，`PrefillAdder` 的 chunked 逻辑，`page_size > 1` 路径，`ChunkedReq`；SSE 流式输出。
+验收：
+- 共享前缀的批量请求：第二批的 `cached_len` > 0，日志可见命中率，且**输出与不开 radix 完全一致**（greedy）。
+- `--max-prefill-length 128` 的 4K 长 prompt：分多步 prefill，输出与一次性 prefill 一致。
+- page_size ∈ {1, 16, 64} 全过。
+- 压力：小 `--num-pages` 下持续进出请求，`check_integrity` 在 idle 时始终通过，无泄漏（跑 10 分钟后 `free_slots + cache == total`）。
+- `stream=true` 的 SSE 逐 token 到达，客户端中途断连 → scheduler 收到 `AbortBackendMsg` 且资源回收。
+
+### Phase 7 — CUDA Graph + Overlap Scheduling `[Pod]`
+
+内容：`GraphRunner`（`at::cuda::CUDAGraph`）、`pad_batch`、attention backend 的 capture/replay 三函数、`overlap_loop`、双 stream、`recordStream`、pinned ring。
+验收：
+- graph on/off、overlap on/off 四种组合，greedy 输出完全一致。
+- decode 吞吐：graph 打开后相对关闭应有可见提升，且提升幅度与 Python 版在同一量级（先在 pod 上测出 Python 版的 graph on/off 比值作为基线，再要求 C++ 版比值不低于它的 80%）。**不预设绝对数字**。
+- `compute-sanitizer --tool memcheck` 与 `racecheck` 跑 overlap 路径无报错；**长跑 30 分钟随机请求无 IMA**（这是 §4.4 的 recordStream 问题的主要检验）。
+
+### Phase 8 — Tensor Parallelism `[Pod, 4×A10G]`
+
+内容：`dist/`（`CpuComm`、`NcclDirectImpl`/`C10dImpl`）、TP 感知的 layers、权重分片、多 rank 消息广播（§6.3）、显存 min/max 同步。
+验收：
+- TP=2、TP=4 下 Phase 3 的 greedy 对拍（**允许与 TP=1 有 bf16 累加顺序造成的微小差异**；验收标准定为：与 *Python 版同 TP 度* 逐 token 相同，而不是与 TP=1 相同）。
+- 4 个 rank 的 radix/free_slots 状态在每步一致（debug 模式下每 N 步 all-gather 一个状态 hash 比对，不一致即 abort）——**这是检验"确定性调度"设计的核心测试**。
+- Chunked + radix + overlap + TP=4 同时开启，跑 Phase 7 的长跑测试。
+
+### Phase 9 — 剩余模型 / MoE / 收尾 `[Pod]`
+
+内容：Qwen3、Llama-3、Mistral；Qwen3-MoE + `MoeBackend`（libtorch 参考实现，选项 B）；shell 模式；可选：`NcclSymmetricBuffer` 优化、Triton-AOT MoE（选项 C）、`trtllm` 骨架。
+验收：各模型 greedy 对拍；MoE 用缩小的自定义 config 做 TP=1/4 对拍；shell 手动验收；`benchmark/online` 的 Python 客户端能打通 C++ server。
+
+---
+
+## 10. 测试方案
+
+### 10.1 总体策略：Python 原版即 oracle
+
+pod 里已有同 commit（`9a91cfa`）的原版（`/root/mini-sglang`）。绝大多数 C++ 行为都有一个"原版给出标准答案"的对照物，所以测试以**对拍（differential testing）**为主，而不是手写期望值。
+
+```
+tests/
+├── unit/          gtest, [Mac+Pod]   纯 C++ 逻辑：registry、序列化、radix、sched_core、utf8、detok、config 解析
+├── gpu/           gtest, [Pod]       单算子/单层：sgl_ops 适配、store_kv、index、attention backend、NCCL、graph
+├── golden/        数据               Python 生成的 oracle：radix 操作 trace、logits、token 序列、chat template 渲染结果、FlashInfer plan 参数
+├── tools/         Python 脚本        生成 golden 的脚本（跑在 pod 的原版环境里）
+└── integration/   pytest/脚本, [Pod] 起真实多进程，用 openai SDK / curl 打
+```
+
+### 10.2 测试层次
+
+| 层 | 内容 | 运行环境 | 例子 |
+|---|---|---|---|
+| **L0 单测** | 无 GPU 依赖的纯逻辑 | Mac + Pod | Registry 重名报错；消息往返；`ModelConfig::from_hf` 对 4 个模型真实 `config.json`（含 Mistral 的 `rope_scaling.rope_theta` 与 `text_config` 嵌套）；UTF-8 切片；radix 随机操作对拍；`DecodeManager::inflight_tokens` 公式 |
+| **L1 算子/组件** | 单个 kernel / 层 vs libtorch 或 Python | Pod | `sgl_ops::rmsnorm` vs `torch.nn.functional.rms_norm`；`store_kv` 与 `index` 沿用原版 `tests/kernel/*` 的用例；RoPE（llama3/yarn scaling）vs Python `get_rope`；attention 每个 backend vs SDPA 参考；`NcclDirectImpl.all_reduce` 沿用原版 `tests/kernel/test_comm.py` |
+| **L2 模型** | 整模型前向 | Pod | Qwen2.5-0.5B prefill logits 对拍；TP=2/4 权重分片后 logits 对拍 |
+| **L3 引擎/调度** | 无网络，进程内驱动 Scheduler | Pod | 构造一串 `UserMsg` → 收 `DetokenizeMsg` 序列，与 Python `LLM` 离线类对拍；移植 `tests/core/test_scheduler.py` |
+| **L4 系统集成** | 真实多进程 + HTTP | Pod | 见 10.4 |
+| **L5 稳定性** | 长跑、故障注入 | Pod | 见 10.5 |
+
+### 10.3 Golden 数据的生成与更新
+
+`tests/tools/gen_golden_*.py`（在 pod 的原版环境里运行，因为那里有 Python 版依赖）产出文件，提交进仓库（小文件）或放 pod 的固定目录（大文件，如 logits）并在文档里记录路径与生成命令。**Golden 带版本元数据**（原版 commit、torch/flashinfer/sgl_kernel 版本、GPU 型号），因为 bf16 数值在不同 GPU/库版本下不同。比较 logits 用相对+绝对误差组合阈值，比较 greedy token 序列用完全相等；**若某 prompt 的 top-1 与 top-2 概率差极小（<1e-3），该位置的不一致视为数值噪声而非 bug**，生成 golden 时同时记录每步 margin，测试里据此豁免。
+
+### 10.4 集成测试（真实多进程）
+
+在 pod 里，用 `kubectl exec` 或进入 pod 后执行（**不要在你本机跑**，本机没有 GPU）。每个场景都是一个脚本，退出码即结果：
+
+1. **冒烟**：`minisgl --model Qwen/Qwen2.5-0.5B-Instruct`，`curl` 非流式，检查 200 且文本非空。
+2. **OpenAI 兼容**：官方 `openai` Python SDK `chat.completions.create(stream=True/False)`，对拍字段（`id/object/choices[0].delta`，`[DONE]` 终止）。
+3. **并发**：64 个并发流式请求，每个都完整收到 `[DONE]`；贪心下每个输出与**单发**时一致（验证 batching 不改变结果）。
+4. **前缀复用**：共享 1K 前缀的 32 个请求，通过日志/metrics 断言 radix 命中，且输出与关闭 radix 一致。
+5. **chunked prefill**：8K prompt + `--max-prefill-length 512`。
+6. **取消**：流式请求读几个 chunk 后断开，断言 scheduler 日志出现 abort 且 KV 回收（`check_integrity` 通过，可用空闲时的 integrity 日志）。
+7. **TP**：`--tp 2`、`--tp 4` 重跑 1–6。
+8. **混合配置矩阵**（用脚本生成，每格跑场景 3）：`attn ∈ {fa, fi, fa,fi}` × `cache ∈ {radix, naive}` × `page_size ∈ {1, 64}` × `overlap ∈ {on, off}` × `graph ∈ {on, off}` × `tp ∈ {1, 2}`。完整笛卡尔积 96 格偏多，用 pairwise（all-pairs）取约 12–15 格。
+9. **跨语言**：C++ scheduler + Python tokenizer/api_server，以及 Python scheduler + C++ tokenizer/api_server（验证线格式兼容，见 §7）。
+10. **兼容 benchmark**：原版 `benchmark/online/bench_simple.py` 直接打 C++ server，吞吐/延迟与原版同量级（不设阈值，仅记录对比）。
+
+### 10.5 稳定性与故障注入
+
+- **长跑**：30–60 分钟，随机长度/随机共享前缀/随机取消，TP=4，所有优化全开。期间每分钟抓 `nvidia-smi` 显存，**断言不单调上涨**（泄漏检测）；结束后 `check_integrity`。
+- **故障注入**：`kill -9` 某个 tokenizer / 某个 TP rank / detokenizer，断言 launcher 在超时内清理全部并非零退出；`kill -9` launcher，断言子进程因 `PDEATHSIG` 退出、`/tmp/minisgl_*` 无残留（socket 文件由 launcher 的 atexit/信号清理，`kill -9` 情形下会残留——这是可接受的，改为在**下次启动时清理同前缀陈旧文件**并在测试里验证）。
+- **Sanitizer**：L0 全量 ASan+UBSan（Mac 上跑）；api_server 多线程部分 TSan；GPU 代码用 `compute-sanitizer memcheck/racecheck/synccheck` 跑 L1 与一次完整生成。
+- **NCCL 挂起检测**：测试 harness 对每个多卡测试设硬超时（如 120s），超时则 `kill` 并导出所有进程的 `gdb -batch -ex "thread apply all bt"`，便于定位死锁。
+
+### 10.6 A10G pod 的使用约定
+
+- **机器事实**：4×A10G 23GB，PCIe（无 NVLink），CUDA 13.0，torch 2.14.1+cu130，已有 Qwen2.5-0.5B/7B。`gpu-test` pod 里 GPU 当前空闲。
+- **能测**：`fa`/`fi`（待 S2 确认 FA3@sm86）、radix、chunked prefill、page size、CUDA graph、overlap、TP=2/4 **正确性**。
+- **不能测**：`trtllm`（sm100）；TP 的**性能扩展性**（PCIe 下 all-reduce 慢，不代表 NVLink）；Hopper 上的 `fa,fi` 默认组合的性能。这些在文档里标为 "unverified"。
+- **显存预算**：23GB/卡。Qwen2.5-7B bf16 = ~15GB，TP=1 剩 ~6GB 给 KV（够跑 smoke，不够压测）；7B 压测用 TP=2。0.5B 用于绝大多数自动化测试。
+- **工作流**：本机编辑 → `kubectl cp` 或 `git` 同步到 pod → pod 内 `cmake --build`。建议 pod 内保持一个持久的 build 目录避免每次重新 FetchContent。**在 pod 上跑任何长任务前先 `nvidia-smi` 确认 GPU 空闲**（`gpu-test` 已运行 46h，`/root` 下有 `profile_*.py/log`、`server_tp1.log` 等之前留下的文件，我不确定是不是你自己的，所以默认当作别人的东西不去动）。
+- ⚠ **共享环境提醒**：`/root/mini-sglang` 和 `/root/*.log` 是已有的，**不要在原目录里改动**；C++ 项目放在 `/root/mini-sglang-cpp`（新目录）。
+
+---
+
+## 11. 已知风险与权衡
+
+按"出问题的概率 × 排查难度"排序。
+
+| # | 风险 | 为什么 C++ 版更糟 | 缓解 |
+|---|---|---|---|
+| **R1** | **在无 Python 的进程里调用 sgl_kernel / FlashInfer 的 ABI 不稳定**（§0 #1 #2 #5）：参数顺序、schema、`.so` 命名都是上游内部约定，升级即坏 | Python 版天然随它们升级；C++ 版相当于"绑死内部接口" | pin 版本；启动自检 schema；plan 参数 golden test；Phase 0 先证伪；适配层关在一个目录里 |
+| **R2** | **overlap 下跨 stream 张量被 allocator 复用 → 间歇性 illegal memory access**（§4.4） | Python 版同样受 caching allocator 影响，原版是靠把张量留在 `ForwardInput` 里延长寿命来规避（源码注释 `to avoid IMA`）；C++ 里 `at::Tensor` 离开作用域即析构，延寿必须显式设计，漏掉一处就会提前归还给 allocator | `recordStream`；所有 `ForwardInput` 张量集中管理；长跑 + `compute-sanitizer`；提供 `--disable-overlap` 作为二分手段（原版有同名 env） |
+| **R3** | **TP 下 rank 间调度分歧 → NCCL 挂死或静默算错**（§1.2） | 任何一处非确定性（`unordered_map` 迭代、指针比较、墙钟）都会造成，且症状是"卡住" | 禁用 `unordered_*` 做调度迭代；逻辑时钟；debug 模式周期性比对各 rank 状态 hash；L5 超时 + 自动 dump 栈 |
+| **R4** | **多进程调试困难**：问题常是"4 个进程里某一个卡在 NCCL"；ZMQ 丢消息（PUB/SUB 慢加入）无报错 | Python 版有 traceback + 容易 print；C++ 崩溃是 SIGSEGV | 所有进程统一结构化日志（带 role/rank/pid/时间戳）；`MINISGL_CHECK` 带上下文；崩溃时 `backtrace`（`std::stacktrace` 或 libunwind）；每个进程可 `--single-process-debug`（Phase 3 的进程内 driver 保留下来）；`gdb -p` 指南 |
+| **R5** | **UTF-8 / 字符串语义差异**：流式输出中文被截断、`�` 判定错 | Python `str` 按码点，C++ `string` 按字节 | 专门的 utf8 工具 + 中文/emoji/代理对单测；detok 对拍 |
+| **R6** | **chat template 渲染偏差**（minja 是 Jinja 子集） | 用 `transformers` 时 jinja2 全功能 | 4 个模型 × 多 case 对拍；退路是手写渲染 |
+| **R7** | **静态注册被链接器丢弃**（§3.1） | Python 的 `import` 必然执行 | OBJECT library；启动期断言期望项存在 |
+| **R8** | **Drogon 线程与 ZMQ 的对接**（socket 非线程安全、回调线程不确定） | asyncio 单线程天然无此问题 | §4.6/§6.1 的"单 ZMQ 线程 + 队列 + 回投 IO 线程"；TSan |
+| **R9** | **CUDA Graph + NCCL + 析构顺序** | 同 Python，但 C++ 析构由语言规则决定而非 GC 时机，顺序错则退出时 hang | 成员声明顺序 + 显式 `shutdown()`；退出路径单测（TP=2 启动→退出 100 次不挂） |
+| **R10** | **构建复杂度**：CUDA+libtorch+Rust(tokenizers)+Drogon 的 FetchContent 在 pod 里的首次构建时间长、易因网络/版本失败 | `pip install` 一条命令 | S5 spike；构建缓存；CMake presets |
+| **R11** | **MoE 用参考实现 → 性能显著差、且无法 graph**（§5.5） | Python 版有 Triton | 明确标注；`MoeBackend` 抽象留出换成 Triton-AOT 的口子；只用于正确性验证 |
+| **R12** | **工作量被低估**：这个项目的 Python 代码约 7.5k 行（不含 benchmark、Triton、已有 csrc）；C++ 通常 1.5–2.5×，且还要新增 launcher、HTTP、tokenizer 绑定等 Python 靠生态白送的部分。 | — | 分阶段，每个阶段独立可交付；Phase 0–2 在 Mac 上就能做，可以先让你体验 L0 的开发节奏再决定是否继续 |
+| **R13** | **本机无 GPU，开发-测试循环长**（每次要同步到 pod 构建） | Python 版也有，但改完就能跑 | L0/L1 严格分层，80% 的逻辑（radix、调度、消息、tokenizer）在 Mac 上闭环；pod 上保持增量构建目录 |
+| **R14** | **pod 是共享环境**：已有他人长期进程与文件；GPU 可能被占 | — | 工作在独立目录；跑前 `nvidia-smi`；不改动已有文件 |
+
+### 有意识的权衡（不是风险，是选择）
+
+1. **不实现 FlashInfer JIT**：只用预编译缓存里已有的 `(dtype, head_dim, ...)` 组合；缓存里没有的配置直接报错。换来适配层简单一个量级，代价是不支持冷门 head_dim。
+2. **`free_slots` 放 CPU**（§3.3）：与原版不同的内部实现，对外行为一致；换来更易测与更少 GPU 同步。
+3. **逻辑时钟代替墙钟做 LRU**：行为上是对原版潜伏不一致的修正，需要在文档/测试里单独标注，不应被当作回归。
+4. **线格式与 Python 版相同**：牺牲一点点序列化的灵活性（受限于原版格式），换来跨语言进程可混部，这对增量迁移与调试是巨大的杠杆。
+5. **`fork+exec` 多进程、不嵌入 Python**：忠实于决策 #2；代价是启动更慢（每个进程各自加载 libtorch，几秒到十几秒）。
+
+---
+
+## 12. 待你拍板的问题（不影响动手前的 Phase 0/1/2）
+
+1. **Phase 0 的 S1/S2 失败时的预案**：若 `dlopen` sgl_kernel 在无 Python 进程里不可行，你是否接受 (a) 提供 stub `PyModule_Create2` 的 hack，还是 (b) 回到"自己用 libtorch 算子 + 自己写少量 CUDA kernel"（会超出"不写 kernel"的范围）？
+2. **MoE 的优先级**：是否同意 Qwen3-MoE 放在最后，且首版用慢速参考实现？
+3. **`trtllm` backend**：A10G 上无法验证，同意仅留骨架吗？
+4. **仓库协作**：代码放 `/Users/lei1.liu/ll-workspace/mini-sglang-cpp`（本机，L0 开发）+ `/root/mini-sglang-cpp`（pod，GPU 构建测试），用 git remote（私有仓库）还是 `kubectl cp`/rsync 同步？
+5. **是否愿意在 Phase 0 之后、Phase 1 之前做一次设计复盘**？Phase 0 的结果可能让 §5.3 和 §9 的顺序发生变化。
+
+---
+
+## 附录 A：原版代码规模与 C++ 估算
+
+Python 行数为 `wc -l` 实测（commit `9a91cfa`）；C++ 列是**我的粗估**，只用来感受量级，不是承诺。
+
+| 原版模块 | 行数 (Py, 实测) | C++ 估算 | 备注 |
+|---|---|---|---|
+| scheduler/ | 846 | ~1500 | 逻辑密度高，但无魔法 |
+| kvcache/ (含 radix) | 559 | ~900 | 手写树 + 所有权 |
+| attention/ | 778 | ~1800（fi 占一半） | 适配层是主要工作量 |
+| engine/ | 539 | ~900 | graph + stream + 显存规划 |
+| layers/ + models/ | 1494 | ~2000 | 含权重加载；每个新模型 ~100 行 |
+| moe/ | 308 | ~400 | 取决于 §5.5 选项 |
+| message/ + utils/mp.py | 352 | ~700 | 字段表 + ZMQ 封装 |
+| server/ + tokenizer/ | 1095 | ~2500 | Drogon + minja + detok + launcher |
+| distributed/ | 147 | ~500 | 加上 CpuComm / TCPStore |
+| kernel/ 的 Python 包装 | 500 | ~0（并入各模块） | 其下 csrc 约 2k 行 C++ **直接复用** |
+| utils/core/env/llm | 846 | ~800 | 含 logger、registry、config |
+| **合计** | **~7.5k** | **~12–14k** | 不含 tests；tests 另估 ~4–6k |
+
+## 附录 B：调研来源与未验证项清单
+
+**已在 pod/源码上直接核实**：FlashInfer 预编译产物是 tvm-ffi `.so`（只 NEEDED libcudart）；sgl_kernel 算子 schema 与 `TORCH_LIBRARY` 注册；`flash_ops` 含 sm_86 SASS；pod 软件/硬件版本；libtorch 的 CMake 配置与 c10d/CUDAGraph 头文件；Drogon 有 `newAsyncStreamResponse`；tokenizers-cpp 有 `EncodeBatch`/`FromBlobJSON`；minja 的限制列表（来自其 README）。
+
+**尚未实测（均已编排进 Phase 0 的 spike）**：无 Python 进程中 `dlopen` sgl_kernel；FA3 在 sm_86 实际可运行；C++ 调 FlashInfer `plan/run` 的数值正确性；pip libtorch 是否带 gloo；`TCPStore` 做 barrier 的延迟；Drogon 在 pod 上的 FetchContent 构建；CUDA Graph 捕获 NCCL 的 C++ 路径；apt 在 pod 上是否可用。
+
+**调研方式说明**：环境里的 WebSearch 工具不可用（代理不支持），因此对第三方库的信息来自 `WebFetch` 读取其 README/头文件与 `gh api` 读取上游仓库，并在 pod 上用 `nm`/`strings`/`ldd`/`cuobjdump` 对实际安装的二进制做了核查。HTTP 框架的对比表中 Boost.Beast / cpp-httplib / Crow / oat++ 的描述基于我对这些库的已有了解，**没有逐一联网核实**，选型结论（Drogon）只依赖已核实的那几条（流式 API、事件循环模型、维护活跃度、C++20 协程）。
