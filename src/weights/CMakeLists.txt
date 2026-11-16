@@ -1,0 +1,4 @@
+add_library(minisgl_safetensors STATIC safetensors.cpp)
+target_include_directories(minisgl_safetensors PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(minisgl_safetensors PUBLIC minisgl_common PRIVATE minisgl_json)
+minisgl_target_defaults(minisgl_safetensors)

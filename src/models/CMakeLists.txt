@@ -1,0 +1,4 @@
+add_library(minisgl_model_config STATIC config.cpp)
+target_include_directories(minisgl_model_config PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(minisgl_model_config PUBLIC minisgl_common PRIVATE minisgl_json)
+minisgl_target_defaults(minisgl_model_config)

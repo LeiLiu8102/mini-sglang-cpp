@@ -53,7 +53,27 @@ SCHED_MUTANTS = [
     ("lazy free applied immediately", MGR, "if (lazy_) lazy_->push_back(indices[i]);\n    else free_slots_.push_back(indices[i]);", "free_slots_.push_back(indices[i]);"),
 ]
 
+ST = "src/weights/safetensors.cpp"
+CFG = "src/models/config.cpp"
+IO_MUTANTS = [
+    ("st: header length not bounded by file size", ST, "if (n > file_size - 8) throw Error(", "if (false) throw Error("),
+    ("st: data range end not checked against file", ST, "if (t.begin > t.end || t.end > data_size)", "if (t.begin > t.end)"),
+    ("st: begin<=end not checked", ST, "if (t.begin > t.end || t.end > data_size)", "if (t.end > data_size)"),
+    ("st: shape/byte-range mismatch accepted", ST, "if (expect != t.end - t.begin)", "if (false)"),
+    ("st: numel overflow not detected", ST, "if (__builtin_mul_overflow(n, d, &n)) return std::nullopt;", "n *= d;"),
+    ("st: overlap check removed", ST, "if (out[i].begin < out[i - 1].end)", "if (false)"),
+    ("st: unknown dtype accepted", ST, "if (t.dtype == StDType::Unknown) throw Error(", "if (false) throw Error("),
+    ("st: negative dim accepted", ST, "if (d < 0) throw Error(", "if (false) throw Error("),
+    ("cfg: rope_theta from rope_scaling ignored", CFG, 'else if (j.contains("rope_scaling") && j["rope_scaling"].is_object() && j["rope_scaling"].contains("rope_theta"))', 'else if (false)'),
+    ("cfg: top-level rope_theta not inherited from wrapper", CFG, 'for (const char* k : {"architectures", "rope_theta", "rope_scaling"})', 'for (const char* k : {"architectures", "rope_scaling"})'),
+    ("cfg: head_dim not derived", CFG, "c.hidden_size / c.num_qo_heads;", "0;"),
+    ("cfg: kv heads default wrong", CFG, 'get_or<int64_t>(j, "num_key_value_heads", c.num_qo_heads)', 'get_or<int64_t>(j, "num_key_value_heads", 1)'),
+    ("cfg: unsupported rope accepted", CFG, 'if (r.rope_type != "default" && r.rope_type != "llama3" && r.rope_type != "yarn")', 'if (false)'),
+    ("cfg: moe expert count key ignored", CFG, 'get_or<int64_t>(j, "num_local_experts", get_or<int64_t>(j, "num_experts", 0))', '0'),
+]
+
 MUTANTS = {
+  "io": (["build/tests/unit/test_safetensors", "build/tests/unit/test_model_config"], IO_MUTANTS),
   "sched": (["build/tests/unit/test_sched_trace", "build/tests/unit/test_sched_core"], SCHED_MUTANTS),
   "radix_property": (["build/tests/unit/test_radix"], RADIX_MUTANTS),
   "radix": (["build/tests/unit/test_radix_trace"], [
