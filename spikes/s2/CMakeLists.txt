@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.27)
+project(spike_s2 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+find_package(Torch REQUIRED)
+add_executable(s2 s2.cpp)
+target_link_libraries(s2 PRIVATE ${TORCH_LIBRARIES} dl)

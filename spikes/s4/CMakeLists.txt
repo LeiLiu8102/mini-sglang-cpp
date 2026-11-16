@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.27)
+project(spike_s4 LANGUAGES CXX)
+set(CMAKE_CXX_STANDARD 20)
+find_package(Torch REQUIRED)
+add_executable(s4 s4.cpp)
+target_link_libraries(s4 PRIVATE ${TORCH_LIBRARIES})
+target_compile_definitions(s4 PRIVATE USE_C10D_NCCL USE_C10D)
+target_include_directories(s4 BEFORE PRIVATE ${NCCL_INC})

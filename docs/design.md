@@ -13,7 +13,7 @@
 | # | 事实 | 证据 | 对设计的影响 |
 |---|------|------|-------------|
 | 1 | **FlashInfer 没有稳定的 C++ API，也没有 CMake 目标。** 它的 kernel 是按 (dtype, head_dim, ...) 组合 JIT/AOT 生成的一个个 `.so`，是 **tvm-ffi 模块**（只依赖 `libcudart`，不依赖 libtorch），入口是 `plan()` / `run()` 两个 tvm-ffi 函数，参数是 DLPack 张量和一长串标量。 | pod 上 `flashinfer_jit_cache/providers/sm80/jit_cache/*/*.so`，`readelf` 只 NEEDED `libcudart.so.13`；`flashinfer/jit/core.py:602` 用 `tvm_ffi.load_module`；仓库根无 `CMakeLists.txt` | 不是"链接"，而是 **运行时 `dlopen` + tvm-ffi C++ API 调用**。参数顺序是 FlashInfer 的内部契约，随版本变，必须 **pin 版本** 并写一个薄适配层（§5.3）。好消息：原项目 `kernel/csrc` 本来就用 tvm-ffi，技术栈一致。 |
-| 2 | **sgl_kernel 的算子通过 `TORCH_LIBRARY(sgl_kernel, ...)` 注册**，`.so` 依赖 libtorch；dlopen 后可经 `c10::Dispatcher` 在 C++ 里调用。`.so` 里有一个未定义符号 `PyModule_Create2`（Python 模块入口）。 | `strings` 看到 `fwd(Tensor q, ...) -> ...`、`rmsnorm(...)` 等 schema；`nm -D -u` 只有 `PyModule_Create2`；无 `BIND_NOW` | **能否在无 Python 进程里 dlopen 是第一个要验证的风险**（Phase 0 spike，§9）。懒绑定下 `dlopen(RTLD_LAZY)` 理论上可行，因为 `PyInit_*` 永远不会被调用；若失败，兜底方案是自己提供一个 stub `PyModule_Create2` 符号。 |
+| 2 | **sgl_kernel 的算子通过 `TORCH_LIBRARY(sgl_kernel, ...)` 注册**，`.so` 依赖 libtorch；dlopen 后可经 `c10::Dispatcher` 在 C++ 里调用。`.so` 里有一个未定义符号 `PyModule_Create2`（Python 模块入口）。 | `strings` 看到 `fwd(Tensor q, ...) -> ...`、`rmsnorm(...)` 等 schema；`nm -D -u` 只有 `PyModule_Create2`；无 `BIND_NOW` | **✅ S1 已实测（`docs/spikes.md`）**：`dlopen(RTLD_LAZY)` 成功，`rmsnorm` 与 FA `fwd` 数值正确；`RTLD_NOW` 会因 `PyModule_Create2` 失败，导出空桩可解决。加载器统一用 `RTLD_LAZY` 并导出桩作保险。 |
 | 3 | **sgl_kernel 一个库就覆盖了几乎所有非 attention 算子**：`rmsnorm`、`fused_add_rmsnorm`、`silu_and_mul`、`gelu_and_mul`、`rotary_embedding`、`topk_softmax`、`moe_align_block_size`、`moe_sum_reduce`、`top_p/min_p_sampling_from_probs`、`top_k/top_p_renorm_probs`，以及 FA 的 `fwd`。 | `strings` + `grep torch.ops.sgl_kernel.*` | C++ 版 **不需要** 对接 FlashInfer 的 norm/rope/sampling 模块。FlashInfer 只剩 `fi` attention 一个接入点。 |
 | 4 | **MoE 的 grouped GEMM 在原版是 Triton kernel（`fused_moe_kernel`）**，C++ 里没有现成等价物。 | `kernel/triton/fused_moe.py`、`kernel/moe_impl.py` | 这是"不自己写 kernel"原则的唯一缺口。给出三个选项（§5.5），**默认选项 B：Qwen3-MoE 放到 Phase 8，最后做，并且可能降级为"按 expert 循环 + libtorch GEMM"的慢速参考实现**。 |
 | 5 | **sgl_kernel 的 schema 随版本变化。** 原项目调用 `topk_softmax(topk_weights, topk_ids, gating_output, renormalize)`；pod 上 0.4.9 的 schema 多了 `moe_softcapping` 和 `correction_bias` 两个参数。 | pod 上 `strings` 输出 | 必须 pin 版本；封装层在 **启动时校验 schema 字符串**，不匹配就 fail-fast 而不是在运行中崩溃（§5.4）。 |
@@ -392,7 +392,7 @@ class C10dImpl        final : public DistributedImpl;  // 对应 TorchDistribute
 
 **原版的"插件栈"（`plugins: List[DistributedImpl]`，取最后一个）在 C++ 里不要复刻**——它是用全局可变列表实现的运行时开关，本质上只有"选一个"。C++ 版：`Context` 持有一个 `std::unique_ptr<DistributedImpl>`，由 `Engine` 在初始化通信时按 `use_nccl_direct` 选择并注入。**不用全局，不用 `static` 可变状态。**
 
-**CPU 侧集合通信**（原版的 `tp_cpu_group` = gloo）：用于 (a) 各 rank 同步可用显存 min/max，(b) 广播"消息条数"，(c) NCCL unique id 分发，(d) shutdown barrier。libtorch 的 c10d 里有 `ProcessGroupGloo`，但 libtorch 官方 wheel 是否包含 gloo 后端需要 Phase 0 验证。**备选（更简单、更好控制）：自己用 `c10d::TCPStore`（libtorch 自带）做 KV 型同步** —— `set/get/wait/add` 足以实现 barrier 与小数据 broadcast，见 §6.3。
+**CPU 侧集合通信**（原版的 `tp_cpu_group` = gloo）：用于 (a) 各 rank 同步可用显存 min/max，(b) 广播"消息条数"，(c) NCCL unique id 分发，(d) shutdown barrier。libtorch 运行时库带 gloo，但 **S4 实测：pip wheel 的 `ProcessGroupGloo.hpp` 依赖 `<gloo/*.h>`，而 wheel 不带这些头文件，C++ 里无法使用**。**因此采用：自己用 `c10d::TCPStore`（libtorch 自带）做 KV 型同步** —— `set/get/wait/add` 足以实现 barrier 与小数据 broadcast，见 §6.3。
 
 ### 3.7 Message
 
@@ -539,7 +539,7 @@ find_package(Torch REQUIRED)                    # 提供 torch / c10 / c10_cuda 
 
 关键点：
 1. **ABI 必须和预编译的 sgl_kernel / flashinfer 完全一致**：同一个 torch 版本（pin 到 2.14.1+cu130）、`_GLIBCXX_USE_CXX11_ABI=1`（已确认 True）。不要自己另下载一个 libtorch zip，否则 `at::Tensor` 的 ABI 与 `sgl_kernel.so` 里的对不上。
-2. **NCCL**：不 `find_package(NCCL)`，而是读 `ldd libtorch_cuda.so` 解析出它实际依赖的 `libnccl.so.2` 路径并链接，再把头文件指向对应版本（pip 包 `nvidia/nccl/include`）。规避风险 #9。
+2. **NCCL**：不 `find_package(NCCL)`，而是读 `ldd libtorch_cuda.so` 解析出它实际依赖的 `libnccl.so.2` 路径并链接，再把头文件指向对应版本（pip 包 `nvidia/nccl/include`）。规避风险 #9。**⚠ S4 实测踩坑**：编译时 `#include <nccl.h>` 若取到系统的 `/usr/include/nccl.h`（2.28.3），而 libtorch 按 pip 的 2.30.7 构建，`ProcessGroupNCCL::Options` 里的 `ncclConfig_t` 布局不同，**会静默堆损坏**（`malloc(): invalid size`）。CMake 必须 `target_include_directories(... BEFORE PRIVATE <pip nvidia/nccl/include>)`，并定义 `USE_C10D_NCCL`、`USE_C10D`（否则 `ProcessGroupNCCL.hpp` 整体被 `#ifdef` 掉）；启动期断言编译期 `NCCL_VERSION_CODE` 等于运行期 `ncclGetVersion()`。
 3. **CUDA 混合编译**：`.cu` 与 `.cpp` 分开放；`.cu` 文件只在 `kernels/` 目录里，通过窄 C++ 接口（`void store_kv(const at::Tensor&, ...)`）暴露，使 libtorch 头文件只需要被 nvcc 看到最小集合（`ATen/ATen.h` 对 nvcc 很慢；kernel `.cu` 里尽量只用 `data_ptr` + 标量，不 include torch 头）。
 4. `target_compile_options(... $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)`，沿用原版 `DEFAULT_CUDA_CFLAGS`。
 5. 运行时 RPATH：把 torch/lib、nccl/lib、cuda/lib64 设进 `INSTALL_RPATH`/`BUILD_RPATH`，避免依赖 `LD_LIBRARY_PATH`。
@@ -557,7 +557,7 @@ void rmsnorm(at::Tensor& out, const at::Tensor& in, const at::Tensor& w, double 
 void fused_add_rmsnorm(at::Tensor& in, at::Tensor& residual, const at::Tensor& w, double eps, bool pdl);
 void silu_and_mul(at::Tensor& out, const at::Tensor& in);
 void rotary_embedding(/* positions, q, k, head_size, cos_sin_cache, is_neox */);
-at::Tensor flash_attn_fwd(/* 把 40 个参数的 fwd 收窄成 ~12 个有意义的参数 */);
+at::Tensor flash_attn_fwd(/* 把 37 个参数的 fwd 收窄成 ~12 个有意义的参数（S2 实测为 37 个；启动期断言 `schema().arguments().size()==37`） */);
 void topk_softmax(...);  void moe_align_block_size(...);  void moe_sum_reduce(...);
 at::Tensor top_p_sampling_from_probs(...);  /* etc. */
 }
@@ -588,7 +588,7 @@ static const c10::OperatorHandle& op() {
 4. `plan()` 返回的 `plan_info` 是一个 `Array<int64>`，原样保存在 `FIMetadata` 里，传给 `run`。
 5. CUDA Graph 路径：`CUDAGraphBatchDecodeWithPagedKVCacheWrapper` 要求 `indptr_buffer`/`indices_buffer`/`last_page_len_buffer` 是**固定地址的 GPU 张量**。适配层里这三块 buffer 作为 `FICaptureData` 成员预分配，`plan()` 把内容写进去，`run()` 在 graph 里读它们。
 
-**这个适配层的工作量不小**（估计 500–800 行 + 对照测试），并且是整个项目里"最不像学习系统设计、最像在对付别人 ABI"的部分。因此 **主线策略是：先用 `fa`（sgl_kernel 的 `fwd`，一个算子搞定）跑通全流程，`fi` 放到后面**（见 §9 Phase 4）。`fa` 的适配只是把 40 参数的 `fwd` 收窄，比 FlashInfer 的 `plan/run` 简单一个量级。
+**这个适配层的工作量不小**（估计 500–800 行 + 对照测试），并且是整个项目里"最不像学习系统设计、最像在对付别人 ABI"的部分。因此 **主线策略是：先用 `fa`（sgl_kernel 的 `fwd`，一个算子搞定）跑通全流程，`fi` 放到后面**（见 §9 Phase 4）。`fa` 的适配只是把 37 参数的 `fwd` 收窄（S2 已在 A10G/sm_86 上用 paged KV 验证数值），比 FlashInfer 的 `plan/run` 简单一个量级。
 
 #### (c) `trtllm` backend
 
@@ -603,11 +603,11 @@ static const c10::OperatorHandle& op() {
 | flashinfer | 0.7.1 | pip（`flashinfer-jit-cache`），运行时 dlopen | plan 参数 golden test |
 | tvm-ffi | 0.1.11 (pod) | pip 包里的 `include/` + `libtvm_ffi.so` | 原项目 kernel 已在用 |
 | libzmq | 4.3.5 | 系统或 FetchContent | pod 只有 C 头文件 |
-| cppzmq | v4.11.0 | FetchContent | header-only |
-| msgpack-c | cpp-9.0.0 | FetchContent | 用 `msgpack-cxx` header-only |
-| nlohmann/json | v3.12.0 | FetchContent | config.json、chat messages |
-| tokenizers-cpp | `main`(2026-05) | FetchContent + cargo | 需要 Rust（pod 有 cargo） |
-| minja | commit pin | FetchContent | 渲染 chat template |
+| cppzmq | v4.10.0（S5 实测） | FetchContent | header-only |
+| msgpack-c | 暂用 tokenizers-cpp 内置副本（S5） | 见下方说明 | header-only；与 tokenizers-cpp 的 `msgpack-cxx` 目标名冲突，Phase 1 改为自行单独构建 tokenizers 的 Rust crate 以夺回版本控制 |
+| nlohmann/json | v3.11.3（S5 实测） | FetchContent | config.json、chat messages |
+| tokenizers-cpp | `main`(2026-05) | FetchContent + cargo | 需要 Rust（pod 有 cargo 1.99；S5 全量冷构建 60s） |
+| minja | commit pin | FetchContent，**只 Populate 不 add_subdirectory** | 纯头文件；其 CMake 在配置期跑 Python 测试（S5 踩坑） |
 | Drogon | v1.9.14 | FetchContent / vcpkg | 见 §6.1 |
 | GoogleTest | v1.15+ | FetchContent | |
 
@@ -692,12 +692,12 @@ rank0:                                          rank i>0:
 
 | 方案 | 说明 |
 |---|---|
-| a. libtorch 的 `ProcessGroupGloo` | 与原版一一对应；需确认 pip torch 带 gloo 后端（Phase 0 验证） |
-| **b. `c10d::TCPStore`（推荐起步）** | libtorch 自带，API 极小：`set/get/add/wait`。barrier = `add("bar_k", 1)` 后 `wait` 到计数 == world；broadcast 小整数 = rank0 `set("bc_k", n)`，其余 `get`。用单调递增的 key 后缀 `k` 避免复用。延迟约 100µs 级，对"每个调度循环一次"可以接受（但要注意：**空闲时每轮循环都会 broadcast**；原版也是如此，blocking 路径除外） |
+| a. libtorch 的 `ProcessGroupGloo` | ❌ **S4 实测不可用**：wheel 缺 gloo 头文件（`gloo/algorithm.h`）。除非另拉一份与 libtorch 版本严格一致的 gloo 源码，不值得 |
+| **b. `c10d::TCPStore`（已选定）** | libtorch 自带，API 极小：`set/get/add/wait`。barrier = `add("bar_k", 1)` 后 `wait` 到计数 == world；broadcast 小整数 = rank0 `set("bc_k", n)`，其余 `get`。用单调递增的 key 后缀 `k` 避免复用。**S4 实测 4 rank add-式 barrier 平均 142µs**，对"每个调度循环一次"可以接受（但要注意：**空闲时每轮循环都会 broadcast**；原版也是如此，blocking 路径除外） |
 | c. 自己用 ZMQ REQ/REP 搭 | 不推荐，重造轮子 |
 | d. 用 NCCL 本身 broadcast 一个 GPU int | 会把 CPU 调度与 GPU stream 耦合，与 overlap 冲突；原版明确用 CPU 组就是为了避免这个 |
 
-起步用 (b)；若测得延迟明显高于 gloo，再评估 (a)。**把它抽象成 `CpuComm` 接口（`barrier()`、`broadcast_i64(root, value)`、`broadcast_bytes`、`all_reduce_min_i64`）**，实现可替换，这也是 `DistributedImpl` 的又一个应用。
+采用 (b)；Phase 8 实测其对 TPOT 的影响，必要时做"无消息时降低同步频率"的优化。**把它抽象成 `CpuComm` 接口（`barrier()`、`broadcast_i64(root, value)`、`broadcast_bytes`、`all_reduce_min_i64`）**，实现可替换，这也是 `DistributedImpl` 的又一个应用。
 
 #### Overlap 主循环（对照原版 `overlap_loop`）
 
@@ -724,6 +724,7 @@ CPU 在 GPU 跑第 t 轮的同时处理第 t-1 轮的结果。**这里没有线�
   - `C10dImpl`：`c10d::ProcessGroupNCCL` + `allreduce`。作为正确性对照与回退。
 - **所有 NCCL 调用都在 `engine_stream_` 上**，集合通信的"所有 rank 必须以相同顺序调用"这一约束由 §1.2 的确定性保证。
 - **NCCL 与 CUDA Graph**：graph 里捕获 all-reduce 要求 `NCCL_...` 没有触发动态分配；原版已验证可行（pynccl + graph）。C++ 版的 `ncclCommInitRank` 必须在 capture 之前完成，且 capture 期间不能 `ncclCommInitRank`。
+  - **S6 实测范围**：只验证了 **`C10dImpl`（`ProcessGroupNCCL`）** 路径：在与捕获相同的 stream 上 warmup 使 communicator 先建立 → `CUDAGraph` 捕获 → 4 卡 replay ×5 结果正确。**`NcclDirectImpl`（直接调 `ncclAllReduce`）的 graph 捕获尚未实测**，留到 Phase 3/7；因此 Phase 7 的默认实现先用 `C10dImpl`。
 
 ### 6.5 Tokenizer / Detokenizer
 
@@ -816,7 +817,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 > 每个阶段结束时 **必须能独立演示并通过其验收**。顺序原则：**先把"最容易证伪的风险"前置（Phase 0），再按"功能由简到繁"推进，并且每加一个功能都有 Python 版可对拍。**
 > 在 Mac 上能做的标注 `[Mac]`，需要 pod 的标注 `[Pod]`。
 
-### Phase 0 — 可行性 spike（不写产品代码，写一次性验证程序）`[Pod]`
+### Phase 0 — 可行性 spike（不写产品代码，写一次性验证程序）`[Pod]` ✅ **已完成，6/6 通过，详见 `docs/spikes.md`**
 
 目的：在投入大量工作前，把§0 里"文档推断但未实测"的风险逐个证伪。每项产出一个 pass/fail 记录写进 `docs/spikes.md`。
 
@@ -829,7 +830,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 | S5. FetchContent 构建 Drogon / cppzmq / msgpack / tokenizers-cpp / minja，**在 pod 上**能一次 `cmake --build` 成功 | 通过；记录是否需要 apt 装额外包 |
 | S6. `at::cuda::CUDAGraph` 捕获一个包含 NCCL all-reduce 的函数 | 4 卡 replay 结果正确 |
 
-**Phase 0 的产出直接决定后续路线**，如果 S1 失败（无法在无 Python 进程里 dlopen），备选是：提供 stub 的 `PyModule_Create2`；再不行，只能嵌入 Python（违背决策 #1，需要回来找你商量）。
+**Phase 0 的产出直接决定后续路线**（以下为事前预案，实际 S1 通过，未触发）：如果 S1 失败（无法在无 Python 进程里 dlopen），备选是：提供 stub 的 `PyModule_Create2`；再不行，只能嵌入 Python（违背决策 #1，需要回来找你商量）。
 
 ### Phase 1 — L0 基础设施 + 消息 + IPC `[Mac]`
 
@@ -999,7 +1000,7 @@ tests/
 
 ## 12. 待你拍板的问题（不影响动手前的 Phase 0/1/2）
 
-1. **Phase 0 的 S1/S2 失败时的预案**：若 `dlopen` sgl_kernel 在无 Python 进程里不可行，你是否接受 (a) 提供 stub `PyModule_Create2` 的 hack，还是 (b) 回到"自己用 libtorch 算子 + 自己写少量 CUDA kernel"（会超出"不写 kernel"的范围）？
+1. ~~**Phase 0 的 S1/S2 失败时的预案**~~（**已作废**：S1/S2 均通过，见 `docs/spikes.md`）。原问题：若 `dlopen` sgl_kernel 在无 Python 进程里不可行，你是否接受 (a) 提供 stub `PyModule_Create2` 的 hack，还是 (b) 回到"自己用 libtorch 算子 + 自己写少量 CUDA kernel"（会超出"不写 kernel"的范围）？
 2. **MoE 的优先级**：是否同意 Qwen3-MoE 放在最后，且首版用慢速参考实现？
 3. **`trtllm` backend**：A10G 上无法验证，同意仅留骨架吗？
 4. **仓库协作**：代码放 `/Users/lei1.liu/ll-workspace/mini-sglang-cpp`（本机，L0 开发）+ `/root/mini-sglang-cpp`（pod，GPU 构建测试），用 git remote（私有仓库）还是 `kubectl cp`/rsync 同步？
@@ -1030,6 +1031,6 @@ Python 行数为 `wc -l` 实测（commit `9a91cfa`）；C++ 列是**我的粗估
 
 **已在 pod/源码上直接核实**：FlashInfer 预编译产物是 tvm-ffi `.so`（只 NEEDED libcudart）；sgl_kernel 算子 schema 与 `TORCH_LIBRARY` 注册；`flash_ops` 含 sm_86 SASS；pod 软件/硬件版本；libtorch 的 CMake 配置与 c10d/CUDAGraph 头文件；Drogon 有 `newAsyncStreamResponse`；tokenizers-cpp 有 `EncodeBatch`/`FromBlobJSON`；minja 的限制列表（来自其 README）。
 
-**尚未实测（均已编排进 Phase 0 的 spike）**：无 Python 进程中 `dlopen` sgl_kernel；FA3 在 sm_86 实际可运行；C++ 调 FlashInfer `plan/run` 的数值正确性；pip libtorch 是否带 gloo；`TCPStore` 做 barrier 的延迟；Drogon 在 pod 上的 FetchContent 构建；CUDA Graph 捕获 NCCL 的 C++ 路径；apt 在 pod 上是否可用。
+**Phase 0 之前尚未实测（现已由 S1–S6 实测，仍未覆盖的部分见 `docs/spikes.md` 各节"未覆盖"）**：无 Python 进程中 `dlopen` sgl_kernel；FA3 在 sm_86 实际可运行；C++ 调 FlashInfer `plan/run` 的数值正确性；pip libtorch 是否带 gloo；`TCPStore` 做 barrier 的延迟；Drogon 在 pod 上的 FetchContent 构建；CUDA Graph 捕获 NCCL 的 C++ 路径；apt 在 pod 上是否可用。
 
 **调研方式说明**：环境里的 WebSearch 工具不可用（代理不支持），因此对第三方库的信息来自 `WebFetch` 读取其 README/头文件与 `gh api` 读取上游仓库，并在 pod 上用 `nm`/`strings`/`ldd`/`cuobjdump` 对实际安装的二进制做了核查。HTTP 框架的对比表中 Boost.Beast / cpp-httplib / Crow / oat++ 的描述基于我对这些库的已有了解，**没有逐一联网核实**，选型结论（Drogon）只依赖已核实的那几条（流式 API、事件循环模型、维护活跃度、C++20 协程）。
