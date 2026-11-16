@@ -1,0 +1,92 @@
+{
+ "backend_abort": {
+  "bytes": 33,
+  "family": "backend",
+  "type": "AbortBackendMsg"
+ },
+ "backend_batch": {
+  "bytes": 337,
+  "family": "backend",
+  "type": "BatchBackendMsg"
+ },
+ "backend_batch_empty": {
+  "bytes": 32,
+  "family": "backend",
+  "type": "BatchBackendMsg"
+ },
+ "backend_exit": {
+  "bytes": 18,
+  "family": "backend",
+  "type": "ExitMsg"
+ },
+ "backend_user_big": {
+  "bytes": 400196,
+  "family": "backend",
+  "type": "UserMsg"
+ },
+ "backend_user_empty": {
+  "bytes": 185,
+  "family": "backend",
+  "type": "UserMsg"
+ },
+ "backend_user_int_in_float": {
+  "bytes": 175,
+  "family": "backend",
+  "type": "UserMsg"
+ },
+ "backend_user_neg_ids": {
+  "bytes": 197,
+  "family": "backend",
+  "type": "UserMsg"
+ },
+ "backend_user_small": {
+  "bytes": 199,
+  "family": "backend",
+  "type": "UserMsg"
+ },
+ "front_batch": {
+  "bytes": 145,
+  "family": "frontend",
+  "type": "BatchFrontendMsg"
+ },
+ "front_reply": {
+  "bytes": 73,
+  "family": "frontend",
+  "type": "UserReply"
+ },
+ "front_reply_empty": {
+  "bytes": 55,
+  "family": "frontend",
+  "type": "UserReply"
+ },
+ "tok_abort": {
+  "bytes": 24,
+  "family": "tokenizer",
+  "type": "AbortMsg"
+ },
+ "tok_batch": {
+  "bytes": 136,
+  "family": "tokenizer",
+  "type": "BatchTokenizerMsg"
+ },
+ "tok_detok": {
+  "bytes": 55,
+  "family": "tokenizer",
+  "type": "DetokenizeMsg"
+ },
+ "tok_tokenize_chat": {
+  "bytes": 205,
+  "family": "tokenizer",
+  "type": "TokenizeMsg"
+ },
+ "tok_tokenize_empty_chat": {
+  "bytes": 141,
+  "family": "tokenizer",
+  "type": "TokenizeMsg"
+ },
+ "tok_tokenize_str": {
+  "bytes": 168,
+  "family": "tokenizer",
+  "type": "TokenizeMsg"
+ }
+}

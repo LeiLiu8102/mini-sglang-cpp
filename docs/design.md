@@ -798,7 +798,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 
 学习目标之一是 C++ 并发/资源管理，这里把规则集中写出来，实现时逐条核对：
 
-1. **每个 ZMQ socket 只属于一个线程**；跨线程用队列 + `inproc` 唤醒。`zmq::context_t` 进程级单例，析构顺序：所有 socket 先 `close()`（`ZMQ_LINGER=0`，否则 `context.shutdown()`/析构可能无限期阻塞等待未送出的消息），最后才析构 context。
+1. **每个 ZMQ socket 只属于一个线程**；跨线程用队列 + `inproc` 唤醒。`zmq::context_t` 进程级单例，析构顺序：所有 socket 先 `close()`（用**有限** `ZMQ_LINGER`，默认 `-1` 会让 `context.shutdown()`/析构在对端消失时无限期阻塞），最后才析构 context。**⚠ 送达契约（Phase 1 实测，见 `docs/spikes.md` §Phase 1）**：`put()` 返回不代表对端已收到，有两种互相独立的丢失：(1) 发送进程关闭/退出时仍排在本进程里的数据——`LINGER=0` 会 100% 丢（200KB~32MB 均实测），有限 linger（≥50ms 实测即 100% 送达；取 1000ms）可避免，不用 `-1` 以免对端消失时退出被挂死；(2) 发送方关闭时**接收方尚未读走的积压**，超出 HWM 缓冲（约 1200 条小消息）的部分被静默丢弃，**与 linger 取值无关**，pyzmq（原版）同样如此。所以长生命周期 socket 不受影响；**需要“退出前必达”的消息必须在应用层 drain/ack 之后才销毁发送方**。
 2. **RAII 一切**：`CudaEvent`、`CudaStreamGuard`、`NcclComm`、`NcclSymmetricBuffer`、`PinnedBuffer`、`IpcSocketFile`（析构 `unlink`）、`ChildProcess`（析构 `kill+waitpid`）。**不使用裸 `new/delete`**，不使用 `malloc/free`（除了对接 C API 的包装类内部）。
 3. **调度路径禁止非确定性容器迭代**（`unordered_*`、按指针排序）。有一个 clang-tidy 自定义检查或 `grep` 的 CI 规则：`src/sched_core/`、`src/scheduler/` 下禁用 `unordered_`。
 4. **跨 stream 张量必须 `recordStream`**，并有单测：用 `compute-sanitizer --tool memcheck` + 构造性地让 allocator 立刻复用块来触发。
@@ -832,7 +832,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 
 **Phase 0 的产出直接决定后续路线**（以下为事前预案，实际 S1 通过，未触发）：如果 S1 失败（无法在无 Python 进程里 dlopen），备选是：提供 stub 的 `PyModule_Create2`；再不行，只能嵌入 Python（违背决策 #1，需要回来找你商量）。
 
-### Phase 1 — L0 基础设施 + 消息 + IPC `[Mac]`
+### Phase 1 — L0 基础设施 + 消息 + IPC `[Mac]` ✅ **已完成，详见 `docs/spikes.md` §Phase 1**
 
 内容：`common/`（Registry、Logger、Env、Check）、`message/`（字段表序列化）、`ipc/`（ZMQ 封装）、CMake 骨架（`MINISGL_BUILD_GPU=OFF`）、gtest。
 验收：

@@ -1,0 +1,15 @@
+# L0: pure C++ (no CUDA, no libtorch). Builds on macOS.
+add_subdirectory(common)
+add_subdirectory(message)
+add_subdirectory(ipc)
+
+if(MINISGL_BUILD_GPU)
+  # L1/L2 land here from Phase 3 on.
+endif()
+
+# Test helper used by tests/interop (not part of the product).
+if(MINISGL_BUILD_TESTS)
+  add_executable(ipc_echo ${PROJECT_SOURCE_DIR}/tools/ipc_echo.cpp)
+  target_link_libraries(ipc_echo PRIVATE minisgl_ipc)
+  minisgl_target_defaults(ipc_echo)
+endif()

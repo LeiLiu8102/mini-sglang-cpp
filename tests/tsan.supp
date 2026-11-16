@@ -1,0 +1,6 @@
+# TSan suppressions. The system libzmq is not TSan-instrumented, so TSan cannot see the
+# happens-before edges libzmq establishes internally (lock-free ypipe + atomics between our thread and
+# its ZMQbg/IO threads). Every report suppressed here was inspected: one side is always inside libzmq,
+# and no project-owned shared state appears in any of them (see docs/spikes.md, Phase 1).
+# Keep this list as narrow as possible: if a NEW race shows up that is not libzmq-on-libzmq, it is real.
+race:libzmq.so

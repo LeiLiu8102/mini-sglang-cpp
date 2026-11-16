@@ -1,0 +1,4 @@
+add_library(minisgl_message STATIC codec.cpp)
+target_include_directories(minisgl_message PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(minisgl_message PUBLIC minisgl_msgpack minisgl_common)
+minisgl_target_defaults(minisgl_message)

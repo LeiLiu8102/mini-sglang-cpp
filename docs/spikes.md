@@ -94,3 +94,94 @@
 5. §5.4：tokenizers-cpp 与 msgpack 的冲突及推荐处理；minja 只 Populate。
 6. §9 Phase 0：标记为已完成并指向本文档；§12 第 1 条已不再需要回答。
 7. 附录 B：把"尚未实测"清单更新为本文档的"未覆盖"项。
+
+---
+
+# Phase 1 结果：L0 基础设施 + 消息 + IPC
+
+> 日期：2026-11-15。Mac（Apple clang 15，CMake 4.1）上开发，Linux（pod，g++ 13.3）上做 ASan/UBSan/TSan。
+> 代码：`include/minisgl/{common,message,ipc}/`、`src/{common,message,ipc}/`、`tests/`、`tools/`。
+
+## 验收结果
+
+| 验收项 | 结果 |
+|---|---|
+| 序列化往返：全部消息类型 × （空 / 大 / 中文 / emoji / 嵌套 Batch） | ✅ 37 个单测全过 |
+| **与 Python 原版逐字节一致**（18 个 golden 用例，由原版 `serialize_type`+`msgpack` 生成） | ✅ C++ 解码 Python 字节后重新编码，**字节完全相同** |
+| **Python ↔ C++ 真实 ZMQ ipc 回环**（原版 Python 进程 → C++ → Python，6 种消息含 200KB tensor、嵌套 Batch） | ✅ 6/6 |
+| PUSH/PULL、PUB/SUB 封装多线程压测 | ✅ Mac；Linux 普通构建 ×10、ASan+UBSan ×5、TSan ×8 全过 |
+| TSan 对**项目自有状态**零报告 | ✅（见下文：11 个报告全部是未插桩的 libzmq 内部，已窄抑制，并做了变异检验） |
+
+测试命令：`cmake -S . -B build && cmake --build build && ctest --test-dir build`；
+互通：`<原版repo>/.venv/bin/python tests/interop/test_python_cpp_ipc.py <原版repo> build/src/ipc_echo`；
+golden 重新生成：`tools/gen_golden.py`（只 import 原版，不修改它）。
+
+## 发现 1：msgpack-c 的 `pack_double` 会把 `1.0` 编成整数 `0x01`
+
+- 现象：往返测试全过，但与 Python golden **逐字节对拍失败**：`temperature=0.0`、`top_p=1.0` 被编成 `0x00`/`0x01`，Python 编的是 `0xcb`+8 字节。
+- 原因：msgpack-c 的 `packer::pack_double` 对"整数值的 double"做了刻意的空间优化（读源码确认）；Python 的 `msgpack` 不这么做。
+- 影响：字节不一致，且对严格区分 int/float 的对端会读出错误类型。
+- 修复：`codec::pack_float64` 手写 `0xcb` + 大端 8 字节；`Packer` 做了一层薄包装以便写原始字节。
+- 教训：**只做往返测试是看不出这个问题的**（编码和解码用的是同一个"错误"），必须有对原版的字节级 golden。
+
+## 发现 2：类型名必须是裸类名
+
+- 现象：golden 解码全部报 `unknown __type__ 'ExitMsg'`。
+- 原因：字段表宏用 `#T` 取名，得到的是 `minisgl::ExitMsg`，线上必须是 Python 的 `cls.__name__`。
+- 修复：`MINISGL_FIELDS(T, "Name", ...)` 显式传线名。往返测试同样发现不了（两端用同一个错名）。
+
+## 发现 3：`ipc://` 发送端关闭时，对端未读积压会被丢弃 —— **原版 Python 同样如此**
+
+这是本阶段最重要的发现，过程曲折，记录如下（包括我中途下错的两个结论）。
+
+**现象**：Mac 上 4 个 producer 各发 2000 条再关闭，Linux 上稳定只收到 4687/8000，而且每个 producer 丢的恰好是各自的**尾部**。
+
+**排查**（每一步都用实验，不是推理）：
+1. 单 producer 也丢（N=2000 收 1180，N≤1000 不丢）→ 与多线程无关，与 ~1000 的 HWM 有关。
+2. 发送端 `close()` 前 sleep 1s 就不丢 → 丢失发生在关闭时。
+3. 纯 libzmq 最小复现（不含项目代码）同样丢；`tcp://`、`inproc://` 不丢，**只有 `ipc://` 丢**。
+4. ❌ **错误结论 A**：「linger 不够」。把 linger 调到 20 秒，数字纹丝不动（4687）。推翻。
+5. ❌ **错误结论 B**：「`zmq_poll` 漏报，把消费者改成 `RCVTIMEO+recv` 就不丢了」。实验里改完确实不丢，但我随后发现 poll 返回 0 后立即做非阻塞 `recv` 也拿不到消息，说明不是 poll 漏报；改成 `RCVTIMEO` 只是让消费者更快、侥幸赢了与关闭的竞争。推翻。
+6. 给 `RCVTIMEO` 版消费者每条加 20µs 延迟 → 同样丢。丢失量只取决于"消费者追不追得上"。
+7. **pyzmq 对照**：之前我拿 pyzmq 发 10 万条"零丢失"做对比，但 Python 发送本身慢（GIL），消费者始终追得上，从未触及 HWM，所以那个对比无效。让消费者稍慢后，**pyzmq 同样丢**（N=5000 收 4133；`close()+ctx.term()`，默认 linger=-1）。
+
+**结论（第一版，后被修正，见下）**：libzmq 4.3.5 的 ipc 传输上，发送方关闭时，对端 pipe 里超出 HWM 缓冲的未读数据会被丢弃，**与 linger 取值无关**。不是项目 bug，原版 Python 也有。
+
+**修正（提交前做全新目录验证时发现）**：上面的“与 linger 无关”**说过头了**。我把 `kCloseLingerMs` 改成 0 之后，之前通过的 Python↔C++ 互通测试稳定失败（`ipc_echo` 发完最后一条 200KB 消息立刻退出）。实验（接收方活跃读取，排除积压）：
+
+| linger | 200KB | 4MB | 32MB |
+|---|---|---|---|
+| 0 | 3/3 丢 | 3/3 丢 | 3/3 丢 |
+| 50ms / 100ms / 500ms | 全送达 | 全送达 | 全送达 |
+
+所以实际有**两种互相独立的丢失机制**：
+1. **本进程里还没交给传输层的数据**（发送后立即 close/退出）：linger=0 必丢，≥50ms 即可。
+2. **接收方未读积压**（发送方关闭时对端有超 HWM 的积压）：与 linger 无关（20 秒、`-1` 都不行）。
+我最初只观察到第 2 种就概括成了“与 linger 无关”，并因此把 linger 设成 0、删掉了原本方向正确的回归测试。现已纠正：linger 取 **1000ms**（有界；比实测有效的最小值 50ms 大 20 倍；不用 `-1` 以免对端消失时进程退出被挂死），并恢复回归测试 `MessageQueuedRightBeforeDestructionIsDelivered`。
+- 这个错误是靠“提交前在全新目录重跑全部验证”发现的；单测套件当时并没有覆盖它（单测 37/37 一直是绿的）。
+
+**对项目的影响与处理**：
+- 长生命周期 socket（进程存活期间一直开着）不受影响，这是本项目的常规用法。
+- 受影响的是**退出路径**：scheduler 退出前最后几条消息不保证送达。已写进设计 §8 规则 1 和 `queue.h` 的契约注释：需要必达的消息必须应用层 drain/ack 后才销毁发送方。
+- `kCloseLingerMs` 取 1000ms（有界），详见上面的修正。
+- 测试：stress 测试改为 producer 等消费者收完再关（正确用法）；新增 `DrainBeforeCloseDeliversEverythingBeyondHwm`（20000 条 ≫ HWM，验证 drain 契约）。**故意不写"未 drain 就关闭会丢"的断言**，因为丢多少依赖时序。
+- 回归测试 `MessageQueuedRightBeforeDestructionIsDelivered` 覆盖机制 1（见上面的修正）；机制 2 故意不写“会丢”的断言，因为丢多少依赖时序，只测 drain 契约。
+
+## 发现 4：平台相关的工具链问题（非项目代码）
+
+- **macOS 上 ASan 不可用**：本机 Apple clang 15，连 `puts("hi")` 编译出的 ASan 程序都启动即崩（`asan_init_is_running` 断言）。UBSan 正常。→ Mac 只跑 UBSan，ASan/TSan 放 pod。
+- **Linux 上 TSan 启动失败**（`unexpected memory mapping`）：内核 ASLR 位数与 gcc 的 TSan 运行时不兼容。用 `setarch -R` 只对该进程关闭 ASLR，**不修改共享 pod 的 sysctl**。同时 `gtest_discover_tests` 改为 `PRE_TEST` 模式，避免构建期运行二进制。
+- **CMake 4.x** 拒绝 libzmq 4.3.5 的旧 `cmake_minimum_required`：对依赖设置 `CMAKE_POLICY_VERSION_MINIMUM=3.5`（只影响依赖，我们自己要求 3.27）。`FetchContent_Populate` 已弃用，改为 `SOURCE_SUBDIR` 指向不存在目录的"只下载"手法。
+
+## TSan 结果的解读
+
+系统 libzmq 没有 TSan 插桩，TSan 看不到它内部（lock-free ypipe + 原子操作）建立的 happens-before，所以报 11 个 race。逐个检查：**每一个的两个访问点都在 libzmq 内部或是对 libzmq 缓冲的读写（`recv_raw` 的 `std::string` 拷贝 vs. IO 线程的写入），没有一个涉及项目自有的共享状态**（`seen/received/done` 等都是 atomic，没出现在任何报告里）。
+
+处理：`tests/tsan.supp` 只压制 `race:libzmq.so`。**变异检验**：故意写一个两线程自增普通 int 的程序，带着这份抑制仍被 TSan 抓到（`racy.cpp:8`）。所以"抑制后零报告"是有效结论，而不是把 TSan 关掉了。
+
+## 本阶段**没有**覆盖的
+
+- **Mac 上的 ASan**（工具链问题，见上）。Linux 上的 ASan+UBSan 已覆盖。
+- **PUB/SUB 慢加入者**：测试里用"探测直到收到"规避；生产里靠"所有 rank ready 后才对外 ack"的顺序保证（设计 §6.2/6.3），Phase 5/8 才能真正验证。
+- **`Registry` 在静态库中被链接器丢弃**的陷阱：目前只有测试里的注册，未覆盖"带注册的 .cpp 在 `.a` 里"的场景，留到有第一个真实注册项（Phase 3/4）时用启动断言验证。
+- **性能**：没有测编码/解码吞吐。200KB tensor 往返正常，但没有基准。
