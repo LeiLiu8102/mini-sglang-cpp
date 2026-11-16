@@ -46,6 +46,13 @@ add_library(minisgl_msgpack INTERFACE)
 target_include_directories(minisgl_msgpack SYSTEM INTERFACE ${msgpack_SOURCE_DIR}/include)
 target_compile_definitions(minisgl_msgpack INTERFACE MSGPACK_NO_BOOST MSGPACK_USE_DEFINE_MAP)
 
+# --- nlohmann/json: tests/tools only (L0 product code does not use JSON) ---
+FetchContent_Declare(nlohmann_json GIT_REPOSITORY https://github.com/nlohmann/json.git GIT_TAG v3.11.3 GIT_SHALLOW ON
+                     SOURCE_SUBDIR _no_cmake_)
+FetchContent_MakeAvailable(nlohmann_json)
+add_library(minisgl_json INTERFACE)
+target_include_directories(minisgl_json SYSTEM INTERFACE ${nlohmann_json_SOURCE_DIR}/include)
+
 # --- GoogleTest ---
 if(MINISGL_BUILD_TESTS)
   FetchContent_Declare(googletest GIT_REPOSITORY https://github.com/google/googletest.git GIT_TAG v1.15.2 GIT_SHALLOW ON)

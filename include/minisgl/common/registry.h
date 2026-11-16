@@ -4,6 +4,7 @@
 // failed lookup lists what *is* registered.
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <string_view>
@@ -55,6 +56,25 @@ class Registry {
   Registry() = default;
   std::map<std::string, Factory, std::less<>> items_;
 };
+
+// Startup assertion: every name the program depends on must be registered. Call it from main() (or the process
+// bootstrap) -- a registration lost to the linker then fails loudly and says exactly what is missing.
+template <class RegistryT>
+void require_registered(const char* what, std::initializer_list<const char*> names) {
+  std::string missing;
+  for (const char* n : names)
+    if (!RegistryT::instance().contains(n)) missing += std::string(missing.empty() ? "" : ", ") + n;
+  if (!missing.empty()) {
+    std::string have;
+    for (const auto& n : RegistryT::instance().names()) have += (have.empty() ? "" : ", ") + n;
+    std::fprintf(stderr,
+                 "[minisgl] startup check failed: %s not registered: [%s]; registered: [%s]. "
+                 "A self-registering .cpp was probably dropped by the linker (put it in a "
+                 "minisgl_add_registration_library()).\n",
+                 what, missing.c_str(), have.c_str());
+    std::abort();
+  }
+}
 
 }  // namespace minisgl
 

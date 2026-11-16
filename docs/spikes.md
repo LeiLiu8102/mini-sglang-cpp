@@ -185,3 +185,94 @@ golden 重新生成：`tools/gen_golden.py`（只 import 原版，不修改它�
 - **PUB/SUB 慢加入者**：测试里用"探测直到收到"规避；生产里靠"所有 rank ready 后才对外 ack"的顺序保证（设计 §6.2/6.3），Phase 5/8 才能真正验证。
 - **`Registry` 在静态库中被链接器丢弃**的陷阱：目前只有测试里的注册，未覆盖"带注册的 .cpp 在 `.a` 里"的场景，留到有第一个真实注册项（Phase 3/4）时用启动断言验证。
 - **性能**：没有测编码/解码吞吐。200KB tensor 往返正常，但没有基准。
+
+---
+
+# Phase 2 结果：radix cache + 调度核心（纯逻辑）
+
+> 日期：2026-11-15。Mac 开发，Linux（pod）跑 ASan/UBSan/TSan。
+> 代码：`include/minisgl/{radix,sched_core}/`、`src/{radix,sched_core}/`、`tests/{unit,regtrap}/`、`tools/`。
+> 产品代码只有两层：`radix/`（`PrefixCache` 接口 + `RadixPrefixCache` + `NaivePrefixCache`）和 `sched_core/`
+> （`Req`/`Batch`、`TableManager`、`CacheManager`、`PrefillManager`、`DecodeManager`、`SchedulerCore`）。不碰 GPU。
+
+## 验收结果
+
+| 验收项（design.md §9 Phase 2） | 结果 |
+|---|---|
+| radix 与原版逐步对拍 | ✅ 每步比较返回值、`size_info`、**整棵树**（key / value / ref_count / 结构）。提交 9 条 trace；另在本地生成 50 条（page_size 1/2/4/16/64，每条 600 步）全过 |
+| 调度核心与原版逐步对拍 | ✅ 直接驱动**原版真正的 `CacheManager/TableManager/PrefillManager/DecodeManager`**（CPU 上），每步比较 `page_table`、`token_pool`、free list **顺序**、table 空闲栈顺序、pending（含分块状态）、decode 集合、容量记账。提交 6 条；另 120 条（5 种 page_size × radix/naive × 12 seed，每条 300 步，≈36000 步，含 4000+ 次分块请求、1100+ 次前缀命中、2000+ 次 abort）全过 |
+| 移植 `tests/core/test_cache_allocate.py` | ✅ 6 个用例全部移植（外加"检测到泄漏页"的反向用例） |
+| 属性测试：N 万步后 `check_integrity` 成立 | ✅ radix：4 种 page_size × 10 万步，对照**朴素参考模型**（与 Python 无关）；`SchedulerCore`：6 个配置 × 2 万步（含随机 abort），每 50 步查账，结束后排空并检查 |
+| ASan / UBSan 干净 | ✅ Linux：84/84，含泄漏检测；120 条大 trace 也在 ASan 下通过 |
+| TSan | ✅ 所有 L0 套件零报告（沿用 Phase 1 的窄抑制） |
+| 变异检验 | radix 对拍 7/9 + 属性测试 8/8；调度核心 17/17（见下） |
+
+测试数：84（普通与 ASan+UBSan 均 84/84）。
+
+## 与计划的偏离与修正（均有依据）
+
+1. **`PendingReq.chunked_req` 必须是 `shared_ptr`，不是设计里写的 `weak_ptr`**（已改 §4.2）。两步之间它是半成品 `Req` 的唯一持有者。
+2. **驱逐顺序比较**：设计里预期"只比集合"。实际的 `evict` 对拍比较的是被释放槽位的**集合**，同时因为每步都比对整棵树，逻辑时钟与墙钟在 LRU 判定上的任何分歧都会通过"后续哪些节点还在"暴露出来——50 条 trace 没有分歧。
+3. **叶子之间的时间戳平局在当前设计中不可达**（一次 walk 只给一条路径打戳，路径上至多一个叶子；实测 200+ 次驱逐 0 次平局）。`uid` 平局规则因此是死代码，但保留为廉价防御，并在 `evict` 里加了 CHECK：一旦将来有人破坏"无平局"这个前提，会立刻失败，而不是让各 TP rank 的驱逐顺序悄悄分叉。
+4. **`free_slots` 在 CPU 上**（设计 §3.3 方案 B），顺序语义与原版 tensor 一致（FIFO，取头追尾），对拍确认。
+5. **`SchedulerCore` 是新增的一层**：把 `scheduler.py` 里所有不涉及 GPU/IPC 的逻辑（消息处理、选批、结果处理、资源释放）收进一个可测试的类，Phase 3 的 `Scheduler` 只是在它外面套 engine/stream/ZMQ。对拍的 replayer 直接调用它，所以通过意味着**产品代码**与原版一致，而不是测试里的一份副本。
+
+## 发现 1：原版 Python 的两个与 abort 有关的资源释放缺陷（C++ 刻意不复刻）
+
+均已在原版上用最小脚本复现；触发条件现实：客户端在首 token 返回前断开连接，`api_server` 会发 `AbortMsg`，而 overlap scheduling 下结果总晚一步到达。
+
+**缺陷 A：abort 与"本步恰好完成"同时发生 → 双重释放。** `abort` 释放了仍在 decode 的请求，但没有把它登记进 `finished_reqs`；它的在途结果随后使其 `finished`，`_process_last_data` 再释放一次。复现输出：`table free list: [0, 1, 1]`——同一个 table 行出现两次，之后**两个不同请求会分到同一行 `page_table`/`token_pool`，互相覆盖，静默产生错误输出**。
+
+**缺陷 B：abort 先于 prefill 结果到达 → 已释放的请求被重新缓存。** 请求被 abort 后，它的 prefill 结果到达且未 finished，走到 `elif batch.is_prefill: cache_req(finished=False)`，把已还回 free list 的槽位又 insert 进 radix 树。复现输出：`free(16) + cache(5) = 21 > 16`——**同一页既在空闲链表又在缓存里**，之后某个请求拿到它、另一个请求命中该前缀，就会读到被覆盖的 KV。**比 A 更容易触发**（只需 abort，不需要同时 finish）。
+
+C++ 的处理：`Req::state` 状态机（`Prefilling/Decoding/Finished/Freed`）+ `SchedulerCore::free_req_resources()` 作为**唯一**释放入口且幂等；`process_results` 对已 `Freed` 的请求不再 `cache_req`。独立单测（`AbortRaces.*`）直接断言正确行为，不依赖 oracle。对拍的生成器则**避开这个窗口**（不对"结果还在途"的请求发 abort），因为那里原版的行为是错的，不能当 oracle。
+
+> 建议：这两处值得向原项目反馈。我没有这么做（未获授权对外发布内容）。
+
+## 发现 2：原版 overlap 语义下，同一请求会被报告 `finished=True` 两次
+
+不是缺陷，是需要知道的既有行为：结果处理滞后一步，处理第 N 步的结果时，请求可能已被第 N+1 步推进到长度上限，于是被判定 finished；第 N+1 步的结果再次报告它。detokenizer 会收到同一请求的两条 `finished=True`。我先把 C++ 测试写成"finished 总数 == 请求数"，失败后才发现这个假设是错的，**用原版逐行跑同一场景，输出与 C++ 完全一致**，于是改测试断言真实契约（每个请求至少一次 finished；资源恰好释放一次）。Phase 5 的 detokenizer 必须能容忍重复的 finished。
+
+## 发现 3：`CHECK` 宏吞掉了多参数消息
+
+`MINISGL_CHECK(cond, "a", x, "b", y)` 在 Phase 1 的实现里只输出最后一个参数（`__VA_ARGS__` 被当成逗号运算符）。Phase 1 只传过 0/1 个参数所以没暴露，写 `Req::check_invariants` 时编译器的 `-Wunused-value` 警告揭示了它。已改成折叠表达式，并加了回归测试。**教训：编译器警告要读，尤其是看起来不相关的。**
+
+## 发现 4：测试工具链自己造成的假象（三次）
+
+这些都不是产品缺陷，但每一个都差点被我当成产品缺陷写进文档，记在这里是为了说明为什么现在的变异检验脚本写成这样：
+
+- **陈旧的静态库**：变异测试恢复源码后，库没有被重建（同一秒内两次修改，make 认为没变），一个"`insert` 取错 slot 范围"的变异体残留在库里，让干净代码看起来有 bug。我据此花了很长时间排查一个不存在的缺陷，最终靠"在源码里加一行 fprintf 后 bug 消失"才识破。修复：`tools/mutate.sh` 恢复后 `touch` 两次、强制全量重建、并校验源文件与备份逐字节相同。
+- **只数 `[ FAILED ]` 行会漏掉崩溃**：变异体触发内部 `MINISGL_CHECK` 会 abort，没有 gtest 的 FAILED 行。我最初据此误判有 2 个变异体"存活"。现在以退出码判定。
+- **`grep` 过滤构建输出会藏起编译失败**：Phase 1 末尾也犯过。现在构建一律看退出码。
+
+## 发现 5：配置前提不满足会让调度器活锁（已加启动校验）
+
+soak 测试里排空阶段 1000 步后 `pending=12 / running=0 / table_free=4 / avail=20`，持续返回 NONE：队首请求需要的 token 数大于整个 KV 池，永远放不下，而 `PrefillManager` 在队首失败时 `break`（与原版一致），后面全部请求饿死。原版靠 `Engine` 里 `max_seq_len = min(config.max_seq_len, num_tokens)` 排除了这种情况。C++ 的 `SchedulerCore` 把它变成**构造时的 CHECK**（并校验页表宽度能容纳最后一整页），误配置在启动时失败而不是线上活锁；`SchedConfig` 里把"准入上限"和"页表物理宽度"拆成两个字段。同样，我自己早期的测试夹具和 oracle 生成器也违反了这个前提——校验一加上它们立刻报错，生成器随后改为遵守同一前提。
+
+## 发现 6：soak 测试最初基本是空转
+
+6 个配置全过、每个 1–17ms，我起疑后统计发现 ps=1 的 20000 步里只有 25 个请求到达：被 abort 的请求从不产生 `finished`，`live` 集合被死 uid 填满。修复后加了**覆盖守卫**（完成数、prefill/decode 批数、分块数、前缀命中数必须超过阈值，否则测试失败），守卫立刻又抓到 ps=1 从不触发分块（预算大于所有 prompt）。**"通过"不等于"测了"。**
+
+## 发现 7：静态注册陷阱——实测复现并落地对策
+
+Phase 1 就记下的待办。`tests/regtrap/` 在 CMake 里真的构造：普通静态库中的孤立注册 → 注册数 0（macOS/Clang 与 Linux/GNU ld 2.42 均如此，**无任何警告**）；`minisgl_add_registration_library()` → 保留；`require_registered()` → 缺失时 abort 并给出可读信息。变异检验：去掉 `$<TARGET_OBJECTS>` 后 `registration_library_keeps_it` 失败。顺带发现当时 `minisgl_radix` 能正常工作只是**碰巧**——工厂函数与注册同在一个 `.cpp`，被引用的符号把注册对象一并拉了进来。现已把工厂查找与注册拆开。
+测试里有意保留 `plain_static_library_loses_the_registration`：若将来某个工具链不再丢弃，它会失败，提示这套机制可以退役，而不是悄悄变成空话。
+
+## 变异检验的结论
+
+- radix 对拍（不含 `check_integrity`，纯靠与 Python 比较）：7/9。存活的 2 个：
+  - `split 时不复制时间戳`：**等价变异体**——`split_at` 只在 `tree_walk` 里调用，调用后立刻覆盖时间戳（原版同样）。
+  - `uid 平局顺序反了`：平局不可达（见偏离 3），现在由 CHECK 守护。
+- radix 属性测试：8/8（其中 `insert 取错 slot 范围` 与 `evict 最新优先` 是被**纯朴素模型**抓住的，说明它独立于 Python 有判别力）。
+- 调度核心：17/17。随机对拍杀"行为类"变异；3 个对拍够不到的（锁定后复检容量、过早 unlock、LazyFree 立即生效）由定向测试杀掉——它们是"随机负载几乎踩不到的边界"。
+  - 其中"过早 unlock"在今天是**行为等价**的（`insert_prefix` 不会驱逐），测试用一个 spy 缓存钉住的是**调用顺序契约**，保护的是将来的修改。
+
+## 本阶段**没有**覆盖的
+
+- **Mac 上的 ASan**（工具链问题，同 Phase 1）；Linux 上已覆盖。
+- **页表与 token pool 现在是 host 矩阵**。Phase 3 要把它们换成 GPU 张量的 host 镜像；那时 `PageTable::at` 的逐元素写入（`allocate_paged` 里按元素写）需要改成批量拷贝，否则会成为性能问题。**本阶段没有测任何性能。**
+- **overlap scheduling 的真正并发**：这里的 "overlap" 只是"结果滞后一步处理"的单线程模拟，与原版语义一致，但没有两个 CUDA stream。stream 安全留到 Phase 7。
+- **`host cache match`（原版 TODO）、HiCache**：原版未实现，也没做。
+- **radix 的 `reset()`**：原版也是 `NotImplementedError`，接口里没有。
+- **属性测试的参考模型只覆盖 radix 的外部行为**，不检查内部节点划分是否"最优"（例如是否存在可合并的单子节点）。原版同样不合并，对拍已确认一致。
+- **词表很小的随机负载**（3–4 个符号）会放大共享前缀；真实场景前缀共享更稀疏、树更宽。没有针对大词表/宽树的专门测试。

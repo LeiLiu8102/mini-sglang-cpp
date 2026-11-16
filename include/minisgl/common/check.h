@@ -13,13 +13,18 @@ namespace minisgl::detail {
   std::fflush(stderr);
   std::abort();
 }
+
+// Streams every argument in order: MINISGL_CHECK(c, "a=", 1, " b=", 2) -> "a=1 b=2".
+template <class... A>
+std::string check_msg(const A&... a) {
+  std::ostringstream os;
+  static_cast<void>((os << ... << a));  // `(os)` alone when there are no arguments
+  return os.str();
+}
 }  // namespace minisgl::detail
 
-#define MINISGL_CHECK(cond, ...)                                                                     \
-  do {                                                                                               \
-    if (!(cond)) [[unlikely]] {                                                                      \
-      ::std::ostringstream _minisgl_os;                                                              \
-      (_minisgl_os << "" __VA_OPT__(<<) __VA_ARGS__);                                                \
-      ::minisgl::detail::check_fail(__FILE__, __LINE__, #cond, _minisgl_os.str());                   \
-    }                                                                                                \
+#define MINISGL_CHECK(cond, ...)                                                                          \
+  do {                                                                                                    \
+    if (!(cond)) [[unlikely]]                                                                             \
+      ::minisgl::detail::check_fail(__FILE__, __LINE__, #cond, ::minisgl::detail::check_msg(__VA_ARGS__)); \
   } while (0)

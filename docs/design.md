@@ -191,7 +191,7 @@ class Registry {
   static const bool MINISGL_UNIQUE(_reg_) = RegistryT::instance().add(name, factory)
 ```
 
-**已知陷阱（必须在设计里就处理，不能留到实现时撞上）**：静态库里没被引用的 `.o` 会被链接器丢弃，导致 `MINISGL_REGISTER` 根本没执行。对策：所有带注册的 `.cpp` 编进 **OBJECT library** 或 `-Wl,--whole-archive`，并在启动时 `assert(Registry::names()` 包含预期项`)`，把"静默丢失"变成"启动即崩"。
+**已知陷阱（Phase 2 已在 macOS/Clang 与 Linux/GNU ld 上实测复现）**：静态库里没被任何符号引用的 `.o` 会被链接器丢弃，`MINISGL_REGISTER` 根本不执行，而且**没有任何警告**（`tests/regtrap/`：普通静态库中注册数为 0）。已落地的对策有两层：(1) `cmake/Registration.cmake` 的 `minisgl_add_registration_library()` 把带注册的 `.cpp` 编成 OBJECT 库，并通过 `$<TARGET_OBJECTS>` 直接交给消费者，不经过归档；(2) `require_registered<Registry>(what, {names...})` 启动期断言，缺项时打印"缺什么、已有什么、可能原因"并 abort。**工厂查找函数（`create_prefix_cache`）与注册要分开放**：前者在普通静态库里，后者在注册库里，否则工厂函数会"碰巧"把注册对象一起拉进来，让陷阱在当前能跑、将来换个文件组织就失效。
 
 ### 3.2 Attention Backend
 
@@ -427,7 +427,7 @@ class C10dImpl        final : public DistributedImpl;  // 对应 TorchDistribute
 **设计**：
 - `Req` 用 `std::shared_ptr<Req>`。引用计数的开销在 CPU 调度路径上（每步 ≤ 几百个 req）可以忽略。
 - **但"资源是否已释放"不依赖引用计数，而是显式状态机**。`Req` 内部有 `enum class State { Pending, Prefilling, Decoding, Finished, Freed }`，`free_req_resources(req)` 在 `Freed` 状态上调用会直接 `MINISGL_CHECK` 失败（debug）/ 静默忽略并记日志（release）。**这样 "double free" 变成一个可观测、可测试的状态转移错误，而不是靠 `finished_reqs` 集合侥幸躲过。**
-- `std::weak_ptr<Req>` 用于 `PendingReq.chunked_req`（避免 `PendingReq` 延长 `Req` 寿命）。
+- ~~`std::weak_ptr<Req>` 用于 `PendingReq.chunked_req`~~ **（Phase 2 更正）**：必须是 `shared_ptr`。分块 prefill 的两步之间，`PendingReq.chunked_req` 是唯一持有那个半成品 `Req`（table 行、已 lock 的 cache handle、`cached_len`）的引用——承载它的 batch 早已释放，用 `weak_ptr` 会在下一步到来前过期。
 
 > **替代方案（作为学习练习可以尝试）**：把 `Req` 放进 slab（`std::vector<Req>` + 稳定 index，类似原版的 `table_idx`），其他地方只存 `ReqId`。更接近 ECS 风格、缓存友好、天然无悬空指针。我没有选它作主方案，是因为 `shared_ptr` 版本与原版逻辑一对一，便于逐函数对照测试；等 Phase 7 之后如果想重构可以再换。
 
@@ -803,7 +803,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 3. **调度路径禁止非确定性容器迭代**（`unordered_*`、按指针排序）。有一个 clang-tidy 自定义检查或 `grep` 的 CI 规则：`src/sched_core/`、`src/scheduler/` 下禁用 `unordered_`。
 4. **跨 stream 张量必须 `recordStream`**，并有单测：用 `compute-sanitizer --tool memcheck` + 构造性地让 allocator 立刻复用块来触发。
 5. **析构顺序即依赖顺序**：成员按"被依赖者在前"声明；`Engine` 里 `comm_` → `kv_cache_`/`model_` → `graph_runner_`。
-6. **`std::shared_ptr` 不做循环引用**：`Req → CacheHandle → RadixNode*`（裸指针，不拥有），`PendingReq → weak_ptr<Req>`。
+6. **`std::shared_ptr` 不做循环引用**：`Req → CacheHandle → RadixNode*`（裸指针，不拥有），`PendingReq → shared_ptr<Req>`（单向，`Req` 不反向持有 `PendingReq`，无环）。
 7. **锁**：scheduler 进程内**零互斥锁**（单业务线程）；api_server 内只有 `RequestTable::mu_`（shared_mutex）和每个 `ReplyChannel::m`，锁序固定：表锁 → 释放 → channel 锁，**不嵌套**。
 8. **信号**：只在 handler 里设 `std::atomic<bool>` / 写 self-pipe。
 9. **fork 之后必须 exec**；不在 fork 后的子进程里初始化 CUDA 或使用父进程的 ZMQ context。
@@ -840,7 +840,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 - **跨语言互通测试**：Python 版 `serialize_type` + `msgpack.packb` 产出的字节，C++ 能解；反之亦然（golden 文件 + 一个 Python↔C++ 的 ZMQ 回环）。
 - ZMQ PUSH/PULL、PUB/SUB 封装通过多线程压测（TSan 干净）。
 
-### Phase 2 — radix cache + 调度核心（纯逻辑）`[Mac]`
+### Phase 2 — radix cache + 调度核心（纯逻辑）`[Mac]` ✅ **已完成，详见 `docs/spikes.md` §Phase 2**
 
 内容：`radix/`（RadixPrefixCache、NaivePrefixCache）、`sched_core/`（TableManager、CacheManager 的 CPU 侧 free list、PrefillManager/PrefillAdder、DecodeManager）。**不碰 GPU。**
 验收：
@@ -979,7 +979,7 @@ tests/
 | **R4** | **多进程调试困难**：问题常是"4 个进程里某一个卡在 NCCL"；ZMQ 丢消息（PUB/SUB 慢加入）无报错 | Python 版有 traceback + 容易 print；C++ 崩溃是 SIGSEGV | 所有进程统一结构化日志（带 role/rank/pid/时间戳）；`MINISGL_CHECK` 带上下文；崩溃时 `backtrace`（`std::stacktrace` 或 libunwind）；每个进程可 `--single-process-debug`（Phase 3 的进程内 driver 保留下来）；`gdb -p` 指南 |
 | **R5** | **UTF-8 / 字符串语义差异**：流式输出中文被截断、`�` 判定错 | Python `str` 按码点，C++ `string` 按字节 | 专门的 utf8 工具 + 中文/emoji/代理对单测；detok 对拍 |
 | **R6** | **chat template 渲染偏差**（minja 是 Jinja 子集） | 用 `transformers` 时 jinja2 全功能 | 4 个模型 × 多 case 对拍；退路是手写渲染 |
-| **R7** | **静态注册被链接器丢弃**（§3.1） | Python 的 `import` 必然执行 | OBJECT library；启动期断言期望项存在 |
+| **R7** | **静态注册被链接器丢弃**（§3.1） | Python 的 `import` 必然执行 | `minisgl_add_registration_library()` + `require_registered()`；**已实测复现并有回归测试（tests/regtrap）** |
 | **R8** | **Drogon 线程与 ZMQ 的对接**（socket 非线程安全、回调线程不确定） | asyncio 单线程天然无此问题 | §4.6/§6.1 的"单 ZMQ 线程 + 队列 + 回投 IO 线程"；TSan |
 | **R9** | **CUDA Graph + NCCL + 析构顺序** | 同 Python，但 C++ 析构由语言规则决定而非 GC 时机，顺序错则退出时 hang | 成员声明顺序 + 显式 `shutdown()`；退出路径单测（TP=2 启动→退出 100 次不挂） |
 | **R10** | **构建复杂度**：CUDA+libtorch+Rust(tokenizers)+Drogon 的 FetchContent 在 pod 里的首次构建时间长、易因网络/版本失败 | `pip install` 一条命令 | S5 spike；构建缓存；CMake presets |

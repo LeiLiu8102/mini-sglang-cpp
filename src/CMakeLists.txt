@@ -2,6 +2,8 @@
 add_subdirectory(common)
 add_subdirectory(message)
 add_subdirectory(ipc)
+add_subdirectory(radix)
+add_subdirectory(sched_core)
 
 if(MINISGL_BUILD_GPU)
   # L1/L2 land here from Phase 3 on.

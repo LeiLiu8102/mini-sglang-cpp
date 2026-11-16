@@ -41,3 +41,11 @@ TEST(Registry, DistinctTagsDoNotShare) {
   struct TagC {};
   EXPECT_FALSE((Registry<Fn, TagC>::instance().contains("one")));
 }
+
+#include "minisgl/common/check.h"
+TEST(Check, MessageStreamsAllArguments) {
+  // Regression: a comma-operator bug once kept only the LAST argument of the message.
+  EXPECT_DEATH(MINISGL_CHECK(1 == 2, "alpha=", 11, " beta=", 22, " gamma"), "alpha=11 beta=22 gamma");
+  EXPECT_DEATH(MINISGL_CHECK(false), "CHECK failed");
+  MINISGL_CHECK(true, "never evaluated ", 1);
+}
