@@ -5,5 +5,4 @@ minisgl_target_defaults(minisgl_radix)
 
 # The registrations ("radix", "naive") must not live in the static library: nothing references that file, so the
 # linker would drop it. Consumers link this registration library instead and receive the object directly.
-minisgl_add_registration_library(minisgl_cache_regs cache_registry.cpp)
-target_link_libraries(minisgl_cache_regs INTERFACE minisgl_radix)
+minisgl_add_registration_library(minisgl_cache_regs LIBS minisgl_radix SOURCES cache_registry.cpp)

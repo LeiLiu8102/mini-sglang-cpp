@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run the ORIGINAL Python Engine (single GPU, no CUDA graph, naive cache, no overlap) on fixed token-id prompts and
-dump: (a) the logits at the last prompt position, (b) the greedy continuation. Runs on the GPU pod.
+dump: (a) the TOP-1 (value, index) of the logits at the last prompt position -- not the full vocab-wide vector,
+which is ~600KB/case and not needed: the comparison only checks the argmax (see tests/gpu/test_qwen2_oracle.cpp
+for why rank >= 2 is not checked), (b) the greedy continuation, (c) the top-1/top-2 margin at every decode step
+(so a comparison can tell "noise near a tie" from a real divergence -- see design.md §10.3). Runs on the GPU pod.
 
 usage: py_golden_gen.py <mini-sglang-repo> <model-snapshot-dir> <dtype: bfloat16|float16> <num_prompts> <gen_len> <out-dir>
 
@@ -33,7 +36,7 @@ def run_one(prompt, n_gen):
     eng.page_table[table_idx, :total] = torch.arange(1, total + 1, dtype=torch.int32, device=dev)
     req = Req(input_ids=torch.tensor(prompt, dtype=torch.int32), table_idx=table_idx, cached_len=0, output_len=n_gen,
               uid=0, sampling_params=SamplingParams(temperature=0.0, max_tokens=n_gen), cache_handle=None)
-    toks, first_logits = [], None
+    toks, first_top1, margins = [], None, []
     for step in range(n_gen):
         batch = Batch(reqs=[req], phase="prefill" if step == 0 else "decode")
         batch.padded_reqs = batch.reqs
@@ -44,20 +47,22 @@ def run_one(prompt, n_gen):
         eng.attn_backend.prepare_metadata(batch)
         with eng.ctx.forward_batch(batch):
             logits = eng.model.forward()
-        if step == 0: first_logits = logits[0].float().cpu().tolist()
+        top2 = logits[0].float().topk(2)
+        if step == 0: first_top1 = [float(top2.values[0]), int(top2.indices[0])]
+        margins.append(float(top2.values[0] - top2.values[1]))
         req.complete_one()
         nxt = int(torch.argmax(logits[0]).item())
         toks.append(nxt)
         req.append_host(torch.tensor([nxt], dtype=torch.int32))
-    return first_logits, toks
+    return first_top1, toks, margins
 
 os.makedirs(out, exist_ok=True)
 cases = []
 for i in range(n_prompts):
     n = rng.randint(3, 40)
     prompt = [rng.randrange(1000, min(vocab, 20000)) for _ in range(n)]
-    lg, toks = run_one(prompt, gen_len)
-    cases.append(dict(prompt=prompt, first_logits=lg, tokens=toks))
+    top1, toks, margins = run_one(prompt, gen_len)
+    cases.append(dict(prompt=prompt, first_logit_top1=top1, tokens=toks, margins=margins))
     print(f"case {i}: prompt_len={n} first tokens={toks[:6]}", flush=True)
 json.dump(dict(model=snap, dtype=dtype_name, gen_len=gen_len, vocab=vocab, cases=cases),
           open(os.path.join(out, f"qwen25_05b_{dtype_name}.json"), "w"))

@@ -1,0 +1,4 @@
+add_library(minisgl_attn STATIC fa.cpp)
+target_include_directories(minisgl_attn PUBLIC ${PROJECT_SOURCE_DIR}/include)
+target_link_libraries(minisgl_attn PUBLIC minisgl_common minisgl_torch minisgl_kvcache minisgl_kernels minisgl_sched_core)
+minisgl_target_defaults(minisgl_attn)

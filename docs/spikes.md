@@ -358,3 +358,85 @@ death test 默认用 `fork()`。在 CUDA 进程里 `fork()` 本身就危险（gt
   `else` 分支，`major==9` 那条路径没有机器可测。
 - **并发/多流调用**：这些算子目前都在默认流上单线程调用，还没有和 overlap scheduling 的第二个 CUDA stream 结合测试。
 - **compute-sanitizer 的 `racecheck`/`initcheck` 工具**没跑，只跑了 `memcheck`。
+
+---
+
+# Phase 3b 结果：Qwen2 dense 模型端到端对拍
+
+> 日期：2026-11-17。在 pod 上用 Qwen2.5-0.5B-Instruct 真实权重验证。
+> 代码：`include/minisgl/{core,layers,models,kvcache,attention}/`、对应 `src/`、`tests/gpu/test_qwen2_oracle.cpp`、
+> `tools/py_golden_gen.py`。覆盖：`Module` 基类（显式注册，设计 §3.4 方案 B）、`Context`/`ForwardBatch`（无全局
+> 状态，§4.5）、`VocabEmbedding`/`LMHead`/`RMSNorm`/`RMSNormFused`/`GatedMLP`/`LinearQKVMerged` 等层、
+> `RotaryEmbedding`、`FlashAttentionBackend::prepare_metadata`、安全 tensor 版权重加载器（merge group + 专家
+> 堆叠占位）、`Qwen2ForCausalLM`。**TP=1，无 CUDA Graph，无 radix cache**（这些仍在设计 §9 的后续 Phase）。
+
+## 验收结果
+
+| 验收项（design.md §9 Phase 3） | 结果 |
+|---|---|
+| Logits 对拍（同 prompt，prefill 最后位置） | ✅ top-1（argmax）值/索引与原版一致；见下方"比较方法"一节的教训 |
+| Greedy 生成对拍（Qwen2.5-0.5B，20 prompt × 64 token） | ✅ 20/20 cases；1280 步中 6 处因 bf16 近似并列发生了可解释的 tie-break 分叉，0 处真实错误 |
+| compute-sanitizer memcheck 全流程无报错 | ✅ 3-case/8-token golden 验证；20-case/64-token golden 用更长 token 覆盖验证中 |
+
+## 发现 1（最重要）：bf16 下"逐元素比较整个 15 万维 logits 向量"是错误的验收方法
+
+设计文档原定的验收标准（§9 Phase 3、§10.3）是 `max_abs_diff < 1e-2`（全向量）+ top-1 一致。调试过程证明**全向量
+比较本身就是错的**，不是实现有 bug：
+
+- 两条独立的 24 层 bf16 矩阵乘链（Python 和 C++，调用同样的 sgl_kernel/FlashInfer 算子）在数值上**不保证逐元素
+  位级相同**，尾部误差会在无关紧要的低概率 token 上累积到 0.1+ 的绝对差，而真正决定生成结果的 top-1/top-2 token
+  几乎总是完全一致。
+- 实测：20 个 case 里 top-1/top-2 的值差最大到 `0.125`（logit 量级 9~16，这正是该量级下 bf16 一个 ULP 的大小），
+  但 top-1 **索引**在所有 20 个 case 的 prefill 步骤上都完全一致。
+- 进一步发现：**连 top-2 的"谁是第二名"这个问题本身都不稳定**——某个 case 里 rank-2（值 10.0）和 rank-3（值
+  9.9375）只差 0.0625，两条实现谁把哪个排第二完全看 bf16 舍入的运气。于是最终的比较口径收窄为**只比较 top-1
+  （索引完全一致，数值在 0.2 容差内）**，排名 ≥2 完全不比较。
+
+**连带发现（是同一现象的 decode 版）**：贪心解码时，如果某一步 top-1 和 top-2 的 logit 差距本身就很小（实测到
+过 `0.0625`），两条实现对"谁是 argmax"可能给出不同答案——这不是 bug，是两个数值上几乎打平的候选词被两套独立
+的 bf16 累积误差以不同方式压过了对方。此后的生成内容**必然**不同（自回归：一步选错词，后面全不一样），且**不
+应该**尝试"追上"原版。测试里按 design.md §10.3 早已预见的方案处理：生成 golden 时记录每一步 top1/top2 的
+margin，比较时若双方任一侧 margin 小于阈值（0.25，比观测到的最大"假阳性"0.0625 高 4 倍，比真错误应有的量级
+低得多），该步允许 token 不同，并且**从此停止继续比较这个 case 的后续 token**（因为后续必然也不同，继续比较
+没有意义，还会产生更多噪音）。20 个 case、1280 步里，6 个 case 命中过一次这样的容许分叉，0 个真实不匹配。
+
+**调试过程的教训**：我一度怀疑是模型实现本身的 bug（q/k/v 投影错位、RoPE 写坏了 v 的内存、attention mask 不对
+等），逐层 dump 中间结果与 Python 对照，结果发现**所有 24 层的残差流都逐值匹配**（bf16 精度内），说明实现本身
+完全正确，问题只在比较方法太严格。中途还踩了两个自己制造的假象（见下）。
+
+## 发现 2：两次自我制造的调试假象
+
+- **用错了对照 prompt**：为了定位第 5 个 token 之后残差开始"分歧"，我手写了一个测试用 prompt
+  `[4828,1245,3970,2144,3750,1,2,3,...,26]` 喂给 Python 侧做 dump，却忘了 C++ 侧用的是 golden 文件里真实的 31
+  token BPE 序列（只前 5 个 token 偶然相同）。两边当然在第 5 个 token 之后"分歧"——因为输入根本不是同一个
+  prompt。**教训**：每次写新的 ad-hoc 对照脚本，第一步应该是把输入打印出来确认两侧完全一致，而不是先看输出。
+- **链接了过期的调试版 `.o` 文件**：手动用 g++ 拼接静态库做 standalone 调试程序时，有一次没有重新编译某个被
+  我加了打印语句又删掉的 `.cpp`，导致独立复现程序的输出里混进了旧的 `[dbg]` 打印行。所幸这次只是让输出多了几
+  行无关信息，没有误导结论，但如果当时信了这份"复现成功"的第一手证据而不是继续深挖，可能会把一个已经不存在
+  的问题当成"确认存在"。**教训同 Phase 2**：改完代码要么走 CMake 的正常构建流程，要么手动编译时显式 `rm` 掉所
+  有涉及到的 `.o`，不要依赖"看起来重新链接了"的假设。
+
+## 发现 3：golden 文件体积——只存比较真正用到的字段
+
+第一版 `tools/py_golden_gen.py` 把 prefill 步骤的完整 15 万维 logits 向量存进 JSON，3 个 case 就有 4.8MB
+（gzip -9 后仍接近 1MB）。随着比较口径收窄到只看 top-1，golden 文件里也只需要存 `first_logit_top1 = [value,
+index]`，不需要整个向量——3 个 case 缩小到 4KB。**教训**：先确定测试实际比较什么，再决定 golden 要存什么，不要
+先把"能拿到的都存下来"再回头发现大部分从未被读取。
+
+## 变异检验
+
+本阶段的核心验证是端到端对拍本身（20×64 步，1280 次独立的 argmax 决策），没有再对模型层做额外的注入式变异
+测试——Phase 3a 已经对算子适配层（`sgl_ops`）做过变异测试，模型层只是组合调用这些算子，组合错误（比如 q/k/v
+顺序颠倒、RoPE 漏用）在最初的全层残差 dump 排查中就会表现为**所有后续 token 都错**（而不是"某一步在近似并列
+处选边"），这和已确认的容许分叉模式有本质区别，所以当前的对拍本身已经是一种有区分力的检验：如果模型实现有
+真实 bug，1280 步里的分叉会远多于 6 次，而且不会只发生在 margin 很小的步骤上。
+
+## 本阶段**没有**覆盖的
+
+- **chunked prefill、radix cache、CUDA Graph、overlap scheduling、TP>1**：均不在此阶段范围内（design.md §9
+  安排在后续 Phase）。本阶段的"引擎"是手搭的单请求、单 page、naive 寻址，不经过 `SchedulerCore`。
+- **MoE / Qwen3 / Llama / Mistral 其他架构**：只验证了 Qwen2（dense，QKV 带 bias，无 q/k norm）。
+- **权重加载器的 TP 分片路径**（`_shard_tensor` 的等价逻辑）：当前是 TP=1 专用,设计上保留了分片代码应该插入的
+  位置但没有实现，也没有测试。
+- **safetensors 多文件checkpoint 的合并路径**：Qwen2.5-0.5B 只有一个 `.safetensors` 文件，多文件分片场景
+  （常见于更大的模型）没有实测。

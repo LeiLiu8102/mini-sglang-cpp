@@ -9,7 +9,7 @@
 add_library(trap_plain_lib STATIC lonely.cpp)
 target_include_directories(trap_plain_lib PUBLIC ${PROJECT_SOURCE_DIR}/include)
 
-minisgl_add_registration_library(trap_fixed_lib lonely.cpp)
+minisgl_add_registration_library(trap_fixed_lib LIBS minisgl_common SOURCES lonely.cpp)
 
 add_executable(trap_plain probe.cpp)
 target_link_libraries(trap_plain PRIVATE trap_plain_lib)
