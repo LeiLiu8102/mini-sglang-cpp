@@ -33,28 +33,28 @@ TEST_P(ConfigGolden, MatchesTheOriginal) {
   const ModelConfig c = ModelConfig::from_json_text(read_text(kDir / (name + ".json")));
   const json e = read_json(kDir / (name + ".expected.json"));
 
-  EXPECT_EQ(c.num_layers, e["num_layers"]);
-  EXPECT_EQ(c.num_qo_heads, e["num_qo_heads"]);
-  EXPECT_EQ(c.num_kv_heads, e["num_kv_heads"]);
-  EXPECT_EQ(c.head_dim, e["head_dim"]);
-  EXPECT_EQ(c.hidden_size, e["hidden_size"]);
-  EXPECT_EQ(c.vocab_size, e["vocab_size"]);
-  EXPECT_EQ(c.intermediate_size, e["intermediate_size"]);
+  EXPECT_EQ(c.num_layers, e["num_layers"].get<int64_t>());
+  EXPECT_EQ(c.num_qo_heads, e["num_qo_heads"].get<int64_t>());
+  EXPECT_EQ(c.num_kv_heads, e["num_kv_heads"].get<int64_t>());
+  EXPECT_EQ(c.head_dim, e["head_dim"].get<int64_t>());
+  EXPECT_EQ(c.hidden_size, e["hidden_size"].get<int64_t>());
+  EXPECT_EQ(c.vocab_size, e["vocab_size"].get<int64_t>());
+  EXPECT_EQ(c.intermediate_size, e["intermediate_size"].get<int64_t>());
   EXPECT_DOUBLE_EQ(c.rms_norm_eps, e["rms_norm_eps"].get<double>());
-  EXPECT_EQ(c.hidden_act, e["hidden_act"]);
+  EXPECT_EQ(c.hidden_act, e["hidden_act"].get<std::string>());
   EXPECT_EQ(c.tie_word_embeddings, e["tie_word_embeddings"].get<bool>());
-  EXPECT_EQ(c.num_experts, e["num_experts"]);
-  EXPECT_EQ(c.num_experts_per_tok, e["num_experts_per_tok"]);
-  EXPECT_EQ(c.moe_intermediate_size, e["moe_intermediate_size"]);
+  EXPECT_EQ(c.num_experts, e["num_experts"].get<int64_t>());
+  EXPECT_EQ(c.num_experts_per_tok, e["num_experts_per_tok"].get<int64_t>());
+  EXPECT_EQ(c.moe_intermediate_size, e["moe_intermediate_size"].get<int64_t>());
   EXPECT_EQ(c.norm_topk_prob, e["norm_topk_prob"].get<bool>());
-  EXPECT_EQ(c.model_type, e["model_type"]);
+  EXPECT_EQ(c.model_type, e["model_type"].get<std::string>());
   EXPECT_EQ(c.architectures, e["architectures"].get<std::vector<std::string>>());
   EXPECT_EQ(c.is_moe(), e["is_moe"].get<bool>());
 
   const json& r = e["rotary_config"];
-  EXPECT_EQ(c.rotary.head_dim, r["head_dim"]);
-  EXPECT_EQ(c.rotary.rotary_dim, r["rotary_dim"]);
-  EXPECT_EQ(c.rotary.max_position, r["max_position"]);
+  EXPECT_EQ(c.rotary.head_dim, r["head_dim"].get<int64_t>());
+  EXPECT_EQ(c.rotary.rotary_dim, r["rotary_dim"].get<int64_t>());
+  EXPECT_EQ(c.rotary.max_position, r["max_position"].get<int64_t>());
   // `base` changes model output, so it is compared exactly -- including the multimodal case where the top-level
   // rope_theta (1e9) must win over the sub-config's default (1e4).
   EXPECT_EQ(c.rotary.base, r["base"].get<double>());
@@ -65,7 +65,7 @@ TEST_P(ConfigGolden, MatchesTheOriginal) {
   const bool py_has_scaling = s.is_object() && s.value("rope_type", "default") != "default";
   ASSERT_EQ(c.rotary.scaling.has_value(), py_has_scaling);
   if (py_has_scaling) {
-    EXPECT_EQ(c.rotary.scaling->rope_type, s["rope_type"]);
+    EXPECT_EQ(c.rotary.scaling->rope_type, s["rope_type"].get<std::string>());
     EXPECT_DOUBLE_EQ(c.rotary.scaling->factor, s.value("factor", 1.0));
     EXPECT_DOUBLE_EQ(c.rotary.scaling->low_freq_factor, s.value("low_freq_factor", 1.0));
     EXPECT_DOUBLE_EQ(c.rotary.scaling->high_freq_factor, s.value("high_freq_factor", 1.0));

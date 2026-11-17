@@ -276,3 +276,85 @@ Phase 1 就记下的待办。`tests/regtrap/` 在 CMake 里真的构造：普通
 - **radix 的 `reset()`**：原版也是 `NotImplementedError`，接口里没有。
 - **属性测试的参考模型只覆盖 radix 的外部行为**，不检查内部节点划分是否"最优"（例如是否存在可合并的单子节点）。原版同样不合并，对拍已确认一致。
 - **词表很小的随机负载**（3–4 个符号）会放大共享前缀；真实场景前缀共享更稀疏、树更宽。没有针对大词表/宽树的专门测试。
+
+---
+
+# Phase 3a 结果：外部 kernel 适配层（sgl_ops）
+
+> 日期：2026-11-16/17。在 pod 上用 `-DMINISGL_BUILD_GPU=ON -DMINISGL_PYTHON=/opt/sglang/bin/python` 构建。
+> 代码：`include/minisgl/kernels/sgl_ops.h`、`src/kernels/sgl_ops.cpp`、`cmake/Torch.cmake`、`tests/gpu/`。
+> 这是 §5.3(a) 设计的落地：sgl_kernel 走 c10 dispatcher，FlashInfer rope 走 tvm-ffi。FA `fwd`（paged KV attention）
+> 的适配层已写出（`flash_attn_with_kvcache`），尚未接入模型，和模型一起在 Phase 3b 对拍。
+
+## 构建
+
+`cmake/Torch.cmake` 用 `MINISGL_PYTHON` 指定的解释器定位 pip 版 libtorch（不单独下 libtorch zip，保证与
+sgl_kernel/flashinfer 的 ABI 一致），并把该解释器 site-packages 下的 `nvidia/nccl/include` 放在 include 路径最前、
+定义 `USE_C10D_NCCL`/`USE_C10D`（S4 的坑）。pod 上一次配置 + 构建成功，无需手工改任何东西。
+
+## 发现 1：rope 必须走 FlashInfer，不能走 sgl_kernel（数值验证，不只是抄 Python 行为）
+
+设计 §5.3 只说"sgl_kernel 覆盖了除 fi attention 外的几乎所有算子"，没有细查 `rotary_embedding`。
+原版 `layers/rotary.py` 用的是 `flashinfer.apply_rope_with_cos_sin_cache_inplace`，cos/sin cache 是 **fp32**；
+sgl_kernel 的 `torch.ops.sgl_kernel.rotary_embedding` 要求 cache 和 q/k **同 dtype**（bf16）。实测两者结果：
+28.5% 的元素不同，最大绝对误差 3.1e-2（相对 fp32 参考，sgl_kernel 路径的误差是 FlashInfer 路径的 2.4 倍）。
+于是 rope 走 `tvm::ffi::Module::LoadFromFile(".../rope/rope.so")`，调用
+`apply_rope_pos_ids_cos_sin_cache(q, k, q_rope, k_rope, cos_sin_cache, pos_ids, interleave)`（原地写回 q_rope/k_rope）。
+`GpuOps::rope_inplace` 因此**拒绝非 fp32 的 cache**（`MINISGL_CHECK`），把这个约束做成了接口的一部分而不是注释。
+
+其余三个算子（`rmsnorm`、`fused_add_rmsnorm`、`silu_and_mul`）在 FlashInfer 和 sgl_kernel 两条路径下**逐位一致**
+（bit-identical，0 差异），说明这几个算子两边用的是同一份底层实现，选哪个不影响数值；选 sgl_kernel 是因为它一个
+`.so` 覆盖面更广，省一次 dlopen。
+
+## 发现 2：FA `fwd` 的 37 参数 schema 与 S2 完全一致，额外验证了 dispatcher 调用缓存
+
+`flash_attn_with_kvcache` 适配层按 `sgl_kernel/flash_attn.py` 的真实调用顺序展开 37 个位置参数，启动期用
+`MINISGL_CHECK(st.size() == 37, ...)` 防止未来漏改。算子句柄（`c10::OperatorHandle`）在 `init()` 里一次性解析并
+缓存在静态结构里，热路径不再查 dispatcher 的符号表——这是 Phase 0 S1/S2 原型里没做的优化，补上了。
+
+## 发现 3：GPU 测试默认跑不满（compute-sanitizer 与 fork 的已知冲突）
+
+`SglOps.RopeRejectsANonFp32Cache` 是一个 `EXPECT_DEATH`（验证 `rope_inplace` 对非 fp32 cache 的检查），gtest 的
+death test 默认用 `fork()`。在 CUDA 进程里 `fork()` 本身就危险（gtest 自己打印警告，见下），而在
+`compute-sanitizer --tool memcheck` 下会挂住（900s 超时也没退出）。
+
+- 不受影响：7 个真正调用 GPU kernel 的测试在 compute-sanitizer 下 **0 errors**。
+- 已设置 `::testing::FLAGS_gtest_death_test_style = "threadsafe"`（避免 fork，改用重新 `exec` 自身），但
+  compute-sanitizer 包住子进程后仍然卡住——这发生在 compute-sanitizer 自己的进程管理层，不是我们代码的问题。
+- **处理方式**：compute-sanitizer 跑分两步：全量跑一次确认前 7 个测试通过，再用 `--gtest_filter=-SglOps.RopeRejectsANonFp32Cache`
+  排除 death test 单独确认 sanitizer 全绿。两次合起来覆盖全部 8 个测试，但没有"一条命令跑完"。
+- 没有去查 compute-sanitizer 内部为什么卡（超出这一步的范围），记在这里供 Phase 3 剩余部分参考：
+  **死亡测试类的 GPU 测试，以后一律单独跑，不和真正调用 kernel 的测试放在同一个 compute-sanitizer 调用里**。
+
+## 发现 4：eps 参数的测试陷阱——"通过"不代表"测了"（本阶段第二次踩到同类坑）
+
+第一版 `RmsnormMatchesReference`/`FusedAddRmsnormUpdatesBothTensorsInPlace` 用的激活值量级是 O(1)（`randn() * 3`），
+`eps=1e-6` 对均方值的影响被 bf16 的舍入误差整个盖住。远程变异测试（`tools/mutate_remote.sh`，在 pod 上改一行源码、
+重新构建、重新跑）把 `eps` 硬编码成 `1e-2` 后测试**仍然通过**——说明原来的测试测不出 eps 有没有被正确传递。
+加了两个专门的测试（`RmsnormEpsIsHonouredWhenActivationsAreTiny`、`FusedAddRmsnormHonoursEpsWhenActivationsAreTiny`），
+用均方值与 `eps` 同量级的输入（`randn() * 1e-3`），并额外断言两个不同 `eps` 的输出必须有可观察的差异
+（否则测试本身也可能测不出来）。加测试后两个 eps 变异体都被抓住。
+
+## 变异检验结果
+
+| 变异 | 结果 |
+|---|---|
+| rope `interleave` 参数反了 | KILLED |
+| `silu_and_mul` 调用被跳过 | KILLED |
+| `fused_add_rmsnorm` 的 `in`/`residual` 参数顺序颠倒 | KILLED |
+| rope 结果写到输入的副本（而不是原地） | KILLED |
+| `rmsnorm` 的 `eps` 被忽略 | KILLED（加测试后） |
+| `fused_add_rmsnorm` 的 `eps` 被忽略 | KILLED（加测试后） |
+
+6/6（含两次因测试不够而补测试后才 KILLED 的）。`tools/mutate_remote.sh` 是本阶段新写的：把整棵树同步到 pod、
+替换一行源码、只重建目标测试二进制、跑、再还原——比 Phase 1/2 的本地 `tools/mutate.sh` 多了"先同步整棵树"这一步，
+因为远程变异前测试文件本身可能也刚改过。
+
+## 本阶段**没有**覆盖的
+
+- **FA `fwd`（paged KV attention）本身没有独立测试**——S2 已经验证过数值，这里只验证了参数展开的数量（37）和
+  编译期类型正确性，没有重新跑一遍数值对拍（留给 Phase 3b，和真实模型的 KV cache 一起测，避免重复造一套假数据）。
+- **sm_90/sm_100 路径未测**：A10G 是 sm_86，`init()` 的 arch 选择分支（`major==9` 选 sm90，否则 sm100）只走过
+  `else` 分支，`major==9` 那条路径没有机器可测。
+- **并发/多流调用**：这些算子目前都在默认流上单线程调用，还没有和 overlap scheduling 的第二个 CUDA stream 结合测试。
+- **compute-sanitizer 的 `racecheck`/`initcheck` 工具**没跑，只跑了 `memcheck`。

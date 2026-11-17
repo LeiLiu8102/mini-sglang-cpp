@@ -1,2 +1,5 @@
 add_subdirectory(unit)
 add_subdirectory(regtrap)
+if(MINISGL_BUILD_GPU)
+  add_subdirectory(gpu)
+endif()

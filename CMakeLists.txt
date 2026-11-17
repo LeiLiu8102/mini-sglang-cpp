@@ -16,6 +16,9 @@ set(MINISGL_SANITIZE "" CACHE STRING "Comma-separated sanitizers, e.g. address,u
 include(cmake/Dependencies.cmake)
 include(cmake/Warnings.cmake)
 include(cmake/Registration.cmake)
+if(MINISGL_BUILD_GPU)
+  include(cmake/Torch.cmake)
+endif()
 
 add_subdirectory(src)
 if(MINISGL_BUILD_TESTS)

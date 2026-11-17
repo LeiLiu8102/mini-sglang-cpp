@@ -8,7 +8,7 @@ add_subdirectory(models)
 add_subdirectory(weights)
 
 if(MINISGL_BUILD_GPU)
-  # L1/L2 land here from Phase 3 on.
+  add_subdirectory(kernels)
 endif()
 
 # Test helper used by tests/interop (not part of the product).

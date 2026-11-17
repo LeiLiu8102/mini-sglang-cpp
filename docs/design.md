@@ -14,7 +14,7 @@
 |---|------|------|-------------|
 | 1 | **FlashInfer 没有稳定的 C++ API，也没有 CMake 目标。** 它的 kernel 是按 (dtype, head_dim, ...) 组合 JIT/AOT 生成的一个个 `.so`，是 **tvm-ffi 模块**（只依赖 `libcudart`，不依赖 libtorch），入口是 `plan()` / `run()` 两个 tvm-ffi 函数，参数是 DLPack 张量和一长串标量。 | pod 上 `flashinfer_jit_cache/providers/sm80/jit_cache/*/*.so`，`readelf` 只 NEEDED `libcudart.so.13`；`flashinfer/jit/core.py:602` 用 `tvm_ffi.load_module`；仓库根无 `CMakeLists.txt` | 不是"链接"，而是 **运行时 `dlopen` + tvm-ffi C++ API 调用**。参数顺序是 FlashInfer 的内部契约，随版本变，必须 **pin 版本** 并写一个薄适配层（§5.3）。好消息：原项目 `kernel/csrc` 本来就用 tvm-ffi，技术栈一致。 |
 | 2 | **sgl_kernel 的算子通过 `TORCH_LIBRARY(sgl_kernel, ...)` 注册**，`.so` 依赖 libtorch；dlopen 后可经 `c10::Dispatcher` 在 C++ 里调用。`.so` 里有一个未定义符号 `PyModule_Create2`（Python 模块入口）。 | `strings` 看到 `fwd(Tensor q, ...) -> ...`、`rmsnorm(...)` 等 schema；`nm -D -u` 只有 `PyModule_Create2`；无 `BIND_NOW` | **✅ S1 已实测（`docs/spikes.md`）**：`dlopen(RTLD_LAZY)` 成功，`rmsnorm` 与 FA `fwd` 数值正确；`RTLD_NOW` 会因 `PyModule_Create2` 失败，导出空桩可解决。加载器统一用 `RTLD_LAZY` 并导出桩作保险。 |
-| 3 | **sgl_kernel 一个库就覆盖了几乎所有非 attention 算子**：`rmsnorm`、`fused_add_rmsnorm`、`silu_and_mul`、`gelu_and_mul`、`rotary_embedding`、`topk_softmax`、`moe_align_block_size`、`moe_sum_reduce`、`top_p/min_p_sampling_from_probs`、`top_k/top_p_renorm_probs`，以及 FA 的 `fwd`。 | `strings` + `grep torch.ops.sgl_kernel.*` | C++ 版 **不需要** 对接 FlashInfer 的 norm/rope/sampling 模块。FlashInfer 只剩 `fi` attention 一个接入点。 |
+| 3 | **sgl_kernel 一个库就覆盖了几乎所有非 attention 算子**：`rmsnorm`、`fused_add_rmsnorm`、`silu_and_mul`、`gelu_and_mul`、`rotary_embedding`、`topk_softmax`、`moe_align_block_size`、`moe_sum_reduce`、`top_p/min_p_sampling_from_probs`、`top_k/top_p_renorm_probs`，以及 FA 的 `fwd`。 | `strings` + `grep torch.ops.sgl_kernel.*` | **⚠ Phase 3a 实测更正**：`rotary_embedding` 不能用 sgl_kernel 的版本——它要求 cos/sin cache 与 q/k 同 dtype（bf16），而原版用的是 FlashInfer 的 `apply_rope_with_cos_sin_cache_inplace`，cache 是 **fp32**。实测两条路径 28.5% 元素不同、sgl_kernel 路径相对 fp32 真值的误差是 FlashInfer 路径的 2.4 倍。因此 **rope 走 FlashInfer 的 tvm-ffi 模块**（`rope/rope.so`），FlashInfer 的接入点不止 `fi` attention 一个。其余算子（`rmsnorm`/`fused_add_rmsnorm`/`silu_and_mul`）两条路径逐位一致，用哪个都可以，选 sgl_kernel 省一次 dlopen。 |
 | 4 | **MoE 的 grouped GEMM 在原版是 Triton kernel（`fused_moe_kernel`）**，C++ 里没有现成等价物。 | `kernel/triton/fused_moe.py`、`kernel/moe_impl.py` | 这是"不自己写 kernel"原则的唯一缺口。给出三个选项（§5.5），**默认选项 B：Qwen3-MoE 放到 Phase 8，最后做，并且可能降级为"按 expert 循环 + libtorch GEMM"的慢速参考实现**。 |
 | 5 | **sgl_kernel 的 schema 随版本变化。** 原项目调用 `topk_softmax(topk_weights, topk_ids, gating_output, renormalize)`；pod 上 0.4.9 的 schema 多了 `moe_softcapping` 和 `correction_bias` 两个参数。 | pod 上 `strings` 输出 | 必须 pin 版本；封装层在 **启动时校验 schema 字符串**，不匹配就 fail-fast 而不是在运行中崩溃（§5.4）。 |
 | 6 | **A10G = sm_86，23GB，4 卡之间是 PCIe（PHB），无 NVLink。** `sgl_kernel/flash_ops.abi3.so`（FA3）含 `sm_80/sm_86/sm_90a` SASS，`sm100/common_ops` 含 `sm_80/89/90/100/120a`（**无 `sm_86`**，但有 `sm_80`，可向前兼容运行）。 | `cuobjdump --list-elf` | A10G 上 **`fa` 和 `fi` 理论上都能跑**（FA3 的 sm86 SASS 存在，这点只读了源码注释和 SASS 列表，**未实测**）；`trtllm` fmha 需要 sm100，**A10G 上不可测**。TP 的正确性可测，**性能不可代表 NVLink 机器**。 |
@@ -556,7 +556,9 @@ namespace sgl_ops {
 void rmsnorm(at::Tensor& out, const at::Tensor& in, const at::Tensor& w, double eps, bool pdl);
 void fused_add_rmsnorm(at::Tensor& in, at::Tensor& residual, const at::Tensor& w, double eps, bool pdl);
 void silu_and_mul(at::Tensor& out, const at::Tensor& in);
-void rotary_embedding(/* positions, q, k, head_size, cos_sin_cache, is_neox */);
+// ⚠ 实现上走 FlashInfer 的 tvm-ffi rope 模块（不是 sgl_kernel 同名算子），因为后者要求 cache 与 q/k 同 dtype，
+// 而原版传入的是 fp32 cache；两条路径数值不一致（Phase 3a 实测）。接口上对调用方透明，仍叫 rope_inplace。
+void rope_inplace(const at::Tensor& positions, at::Tensor& q, at::Tensor& k, int64_t head_size, const at::Tensor& cos_sin_cache);
 at::Tensor flash_attn_fwd(/* 把 37 个参数的 fwd 收窄成 ~12 个有意义的参数（S2 实测为 37 个；启动期断言 `schema().arguments().size()==37`） */);
 void topk_softmax(...);  void moe_align_block_size(...);  void moe_sum_reduce(...);
 at::Tensor top_p_sampling_from_probs(...);  /* etc. */
