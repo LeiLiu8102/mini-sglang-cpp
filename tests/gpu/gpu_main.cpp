@@ -4,6 +4,7 @@
 
 #include <cstdlib>
 
+#include "minisgl/kernels/fi_ops.h"
 #include "minisgl/kernels/sgl_ops.h"
 
 int main(int argc, char** argv) {
@@ -17,6 +18,8 @@ int main(int argc, char** argv) {
   }
   try {
     minisgl::kernels::init({std::string(site) + "/sgl_kernel", std::string(site) + "/flashinfer_jit_cache/providers/sm80/jit_cache"});
+    // head_dim=64 covers every golden config's "fi" needs (Qwen2.5-0.5B, Llama-3.1-8B): see fi_ops.h.
+    minisgl::kernels::fi::init({std::string(site) + "/flashinfer_jit_cache/providers/sm80/jit_cache", /*head_dim=*/64});
   } catch (const std::exception& e) {
     std::fprintf(stderr, "kernel init failed: %s\n", e.what());
     return 3;

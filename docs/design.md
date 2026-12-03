@@ -859,7 +859,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 - **Greedy 生成对拍**：Qwen2.5-0.5B，20 个 prompt × 64 token，~~C++ 与 Python 版输出 token 序列完全一致~~。**（允许在某一步两侧 top-1/top-2 margin 都很小时 token 分叉：生成 golden 时记录每步 margin，比较时任一侧 margin 低于阈值就放过该步并停止继续比较该 case 的后续 token——自回归下分叉后必然不同，继续比较没有意义。实测 20 case×64 步里 6 处命中此豁免，0 处真实不一致。）**
 - 显存：`compute-sanitizer --tool memcheck` 跑一次完整生成无报错。
 
-### Phase 4 — 另一个 attention backend + hybrid `[Pod]` 🚧 **核心适配层已在 A10G 上跑通，CLI/auto-select 仍未做**
+### Phase 4 — 另一个 attention backend + hybrid `[Pod]` ✅ **验收标准（四配置 greedy 对拍 + plan golden test）已在 A10G 上全部通过；`--attn` CLI 解析和 `adjust_config` 属于后续 Phase，见下**
 
 内容：实现 `fa` 与 `fi` 中尚未做的那个（§5.3 (b) 的 plan 适配层），`HybridBackend`，`--attn` 解析与 `adjust_config`。
 验收：`fa`、`fi`、`fa,fi`、`fi,fa` 四种配置，Phase 3 的 greedy 对拍全部通过；FlashInfer `plan` 参数 golden test 通过。
@@ -901,12 +901,21 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
   无关的"cannot open /config.json"错误而不是干净跳过——改成同时检查指针非空和字符串非空。
 - `tests/gpu/test_fi_ops.cpp` 的 `at::cuda::device_synchronize()` 编译不过（该 API 不存在于这个 libtorch
   版本），改成 `C10_CUDA_CHECK(cudaDeviceSynchronize())`。
+- **验收标准达成**：`tests/gpu/test_qwen2_oracle.cpp` 改成 `INSTANTIATE_TEST_SUITE_P` 跑 `fa`/`fi`/`fa,fi`/
+  `fi,fa` 四种配置（之前硬编码只测 `fa`），`TinyEngine` 改用 `create_attention_backend` 而不是直写
+  `FlashAttentionBackend`。下载了 golden 文件指定的 `Qwen/Qwen2.5-0.5B-Instruct` 快照（哈希与
+  `tests/golden/qwen25_05b_bfloat16.json` 里记录的完全一致）。四个配置全部通过（3 cases、1 次容忍的近似并
+  列 flip、0 次真实不一致，和原来单测 `fa` 时的结果一样——换 backend 不应该改变数值结果，确实没改变）。过
+  程中又发现一个 bug：共享的 `tests/gpu/gpu_main.cpp` 只调用了 `kernels::init()`（sgl_ops 的
+  rmsnorm/rope），从没调用过 `kernels::fi::init()`，所以任何构造 `"fi"` backend 的测试都会在
+  `fi_ops.cpp:129` 的 `MINISGL_CHECK(state().ready, ...)` 处 abort——`test_fi_ops.cpp` 原来是自己在
+  `SetUp()` 里单独调用 `fi::init()` 才掩盖了这个问题。修法：`gpu_main.cpp` 现在也调用
+  `kernels::fi::init()`（`fi::init()` 本身是幂等的，`test_fi_ops.cpp` 自己的调用不受影响）。
 
-**本阶段尚未做**：`--attn` 命令行参数解析本身（`validate_attn_backend` 已就位，但还没有一个 CLI argv
-解析器调用它——这属于 §6.2 launcher，尚未到那个 Phase）；`adjust_config` 的 auto-backend 选择逻辑
-（`is_sm100_supported()` 等机器探测，必须在真实 GPU 上写/测）；四种配置（`fa`/`fi`/`fa,fi`/`fi,fa`）下 Phase 3
-的 greedy 对拍——这次拿到的 pod 是全新实例，没有缓存任何 HF 模型快照，下载模型超出了这次验证的范围，留给
-下次。
+**本阶段尚未做**（属于后续 Phase 的范围，不计入本阶段验收）：`--attn` 命令行参数解析本身
+（`validate_attn_backend` 已就位，但还没有一个 CLI argv 解析器调用它——这属于 §6.2 launcher）；
+`adjust_config` 的 auto-backend 选择逻辑（`is_sm100_supported()` 等机器探测，必须在真实 GPU 上写/测，且
+这类探测本身更适合留到有多种 GPU 型号可测时再做）。
 
 ### Phase 5 — 多进程骨架：tokenizer / detokenizer / scheduler(单 rank) / launcher / 最简 HTTP `[Pod]`
 

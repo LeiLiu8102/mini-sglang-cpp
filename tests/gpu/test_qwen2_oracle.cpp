@@ -20,11 +20,13 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 
-#include "minisgl/attention/fa.h"
+#include "minisgl/attention/base.h"
 #include "minisgl/common/log.h"
 #include "minisgl/kvcache/pool.h"
 #include "minisgl/models/base.h"
@@ -62,19 +64,21 @@ struct TinyEngine {
   at::Device device{at::kCUDA, 0};
   at::TensorOptions opts;
   std::unique_ptr<KVCachePool> kv;
-  std::unique_ptr<FlashAttentionBackend> attn;
+  std::unique_ptr<AttnBackend> attn;
   at::Tensor page_table_tokens;  // [1, max_seq_len] int32 (device): row 0 is our one request's token->slot map
   std::unique_ptr<LLMModel> model;
 
-  explicit TinyEngine(const std::string& snapshot_dir) {
+  // attn_backend_name: "fa", "fi", "fa,fi" or "fi,fa" -- passed straight to create_attention_backend, so this
+  // TinyEngine doubles as the harness for Phase 4's four-config acceptance criterion (design.md §9 Phase 4).
+  TinyEngine(const std::string& snapshot_dir, const std::string& attn_backend_name) {
     cfg = ModelConfig::from_file(snapshot_dir + "/config.json");
     opts = at::TensorOptions().dtype(at::kBFloat16).device(device);
     constexpr int64_t kMaxSeqLen = 512, kNumPages = 4096;  // page_size=1: pages == tokens
     page_table_tokens = at::zeros({1, kMaxSeqLen}, at::TensorOptions().dtype(at::kInt).device(device));
     kv = std::make_unique<KVCachePool>(cfg.num_kv_heads, cfg.num_layers, cfg.head_dim, kNumPages, /*page_size=*/1,
                                        at::kBFloat16, device);
-    attn = std::make_unique<FlashAttentionBackend>(*kv, /*page_size=*/1, std::pow(static_cast<double>(cfg.head_dim), -0.5),
-                                                   &page_table_tokens);
+    attn = create_attention_backend(attn_backend_name, *kv, /*page_size=*/1,
+                                     std::pow(static_cast<double>(cfg.head_dim), -0.5), &page_table_tokens);
     model = create_model(cfg, opts);
     load_weights_into(*model, cfg, snapshot_dir, opts);
   }
@@ -140,14 +144,24 @@ struct TinyEngine {
   }
 };
 
-TinyEngine& engine() {
-  static TinyEngine e(std::getenv("MINISGL_MODEL_SNAPSHOT") ? std::getenv("MINISGL_MODEL_SNAPSHOT") : "");
-  return e;
+// One TinyEngine per attn backend name, built lazily and cached for the process lifetime (weight loading takes
+// a few seconds; INSTANTIATE_TEST_SUITE_P below runs all 4 Phase 4 configs in one binary, so this keeps the
+// total runtime at ~4 loads instead of reloading per test if gtest ever re-enters a param more than once).
+TinyEngine& engine(const std::string& attn_backend_name) {
+  static std::map<std::string, std::unique_ptr<TinyEngine>> engines;
+  auto it = engines.find(attn_backend_name);
+  if (it == engines.end()) {
+    const char* snapshot = std::getenv("MINISGL_MODEL_SNAPSHOT");
+    it = engines.emplace(attn_backend_name, std::make_unique<TinyEngine>(snapshot ? snapshot : "", attn_backend_name)).first;
+  }
+  return *it->second;
 }
 
 }  // namespace
 
-TEST(Qwen2Oracle, GreedyGenerationMatchesPythonExactly) {
+class Qwen2Oracle : public ::testing::TestWithParam<std::string> {};
+
+TEST_P(Qwen2Oracle, GreedyGenerationMatchesPythonExactly) {
   const char* model_env = std::getenv("MINISGL_MODEL_SNAPSHOT");
   const char* golden_env = std::getenv("MINISGL_GOLDEN_FILE");
   if (!model_env || !*model_env || !golden_env || !*golden_env) {
@@ -158,7 +172,7 @@ TEST(Qwen2Oracle, GreedyGenerationMatchesPythonExactly) {
   ASSERT_TRUE(f.good()) << golden_env;
   json golden = json::parse(f);
 
-  auto& eng = engine();
+  auto& eng = engine(GetParam());
   int n_cases = 0, n_noise_flips = 0, n_real_mismatches = 0;
   for (const auto& c : golden["cases"]) {
     SCOPED_TRACE("case " + std::to_string(n_cases));
@@ -194,3 +208,12 @@ TEST(Qwen2Oracle, GreedyGenerationMatchesPythonExactly) {
   MINISGL_INFO_RANK0("oracle comparison: ", n_cases, " cases, ", n_noise_flips, " tolerated near-tie flips, ", n_real_mismatches,
                      " real mismatches");
 }
+
+// design.md §9 Phase 4 acceptance criterion: fa, fi, fa,fi (prefill=fa/decode=fi) and fi,fa (prefill=fi/decode=fa)
+// must all reproduce the Python oracle's greedy output.
+INSTANTIATE_TEST_SUITE_P(AttnBackends, Qwen2Oracle, ::testing::Values("fa", "fi", "fa,fi", "fi,fa"),
+                         [](const ::testing::TestParamInfo<std::string>& info) {
+                           std::string name = info.param;
+                           std::replace(name.begin(), name.end(), ',', '_');
+                           return name;
+                         });
