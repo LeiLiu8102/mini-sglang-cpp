@@ -1,4 +1,4 @@
-add_library(minisgl_kernels STATIC sgl_ops.cpp)
+add_library(minisgl_kernels STATIC sgl_ops.cpp fi_ops.cpp)
 target_include_directories(minisgl_kernels PUBLIC ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(minisgl_kernels PUBLIC minisgl_common minisgl_torch minisgl_tvm_ffi)
 target_link_libraries(minisgl_kernels PRIVATE ${CMAKE_DL_LIBS})

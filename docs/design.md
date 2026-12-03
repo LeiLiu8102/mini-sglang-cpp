@@ -859,10 +859,43 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 - **Greedy 生成对拍**：Qwen2.5-0.5B，20 个 prompt × 64 token，~~C++ 与 Python 版输出 token 序列完全一致~~。**（允许在某一步两侧 top-1/top-2 margin 都很小时 token 分叉：生成 golden 时记录每步 margin，比较时任一侧 margin 低于阈值就放过该步并停止继续比较该 case 的后续 token——自回归下分叉后必然不同，继续比较没有意义。实测 20 case×64 步里 6 处命中此豁免，0 处真实不一致。）**
 - 显存：`compute-sanitizer --tool memcheck` 跑一次完整生成无报错。
 
-### Phase 4 — 另一个 attention backend + hybrid `[Pod]`
+### Phase 4 — 另一个 attention backend + hybrid `[Pod]` 🚧 **代码已写，未在 GPU 上验证**（无 pod 时先完成的非 GPU 部分，见下）
 
 内容：实现 `fa` 与 `fi` 中尚未做的那个（§5.3 (b) 的 plan 适配层），`HybridBackend`，`--attn` 解析与 `adjust_config`。
 验收：`fa`、`fi`、`fa,fi`、`fi,fa` 四种配置，Phase 3 的 greedy 对拍全部通过；FlashInfer `plan` 参数 golden test 通过。
+
+**已完成（2026-12-02，无 pod 时在 Mac 上做的准备工作）**：
+- `include/minisgl/kernels/fi_ops.h` + `src/kernels/fi_ops.cpp`：`plan()`/`paged_run()` 的 tvm-ffi 适配层。
+  `plan()` 的 20 个参数**双重验证**：(1) 下载真实 `flashinfer-python==0.7.1` wheel，monkeypatch
+  `get_batch_prefill_module` 录制 `BatchPrefillWithPagedKVCacheWrapper.plan()` 实际传给底层模块的位置参数（纯
+  Python 侧，不需要 GPU/编译），固化为 `tests/golden/fi/plan_args.json`；(2) 与 flashinfer 的
+  `BatchPrefillWithKVCachePlan` TVM_FFI_DLL_EXPORT_TYPED_FUNC 签名（`batch_prefill_jit_binding.cu`）逐参数对
+  照，两者一致。`paged_run()` 的 29 个参数**只做了源码核对**（读 `prefill.py` 的 fa2 分支 + `.cu` 签名），
+  **没有**像 `plan()` 一样被 monkeypatch 实测过（`paged_run` 在 Python 侧的真实入口是
+  `@register_custom_op` 包装的 49 参数函数，monkeypatch 只能录到这一层，录不到它内部转发给底层模块的子
+  集）——这是本阶段遗留的最大未闭合风险点，**必须在 pod 上跑 `tests/gpu/test_fi_ops.cpp` 确认**。
+- `include/minisgl/attention/fi.h` + `src/attention/fi.cpp`：`FlashInferBackend`/`FIMetadata`，只实现原版
+  `use_tensor_cores=true`（即走 `BatchPrefillWithPagedKVCacheWrapper`）的路径——本仓库 golden configs 里的
+  GQA 比例（Qwen2.5-0.5B 7:1、Llama-3.1-8B 4:1、Qwen3 4:1/8:1）全部 ≥4，原版的 `use_tensor_cores` 判断
+  （`GQA>=4`）在这些配置下恒为真，所以没实现 `use_tensor_cores=false` 的朴素 decode wrapper 路径。按原版
+  `_initialize_metadata_once` 的方式每 batch 只 `plan()` 一次（不是每层），避免 pinned buffer 的异步 H2D
+  拷贝被下一层的 plan 覆写。
+- `include/minisgl/attention/hybrid.h` + `src/attention/hybrid.cpp`：`HybridBackend`，按
+  `python/minisgl/attention/base.py` 原样迁移（prefill/decode 分流；graph 相关钩子固定转给 decode 侧）。
+- `include/minisgl/attention/base.h` 扩充：`AttnBackendFactory` 从空参工厂改为
+  `(KVCachePool&, page_size, softmax_scale, page_table_tokens*)` 四参数工厂；新增
+  `create_attention_backend`/`validate_attn_backend`（`src/attention/factory.cpp`，纯查找，和
+  `cache_factory.cpp`/`models/factory.cpp` 同一风格），`src/attention/registry.cpp`（`minisgl_attn_regs` 注册
+  库）里注册 `"fa"`/`"fi"`；`"fi"` 的 `page_size != 1` 检查放在注册的构造 lambda 里，在构造期而不是第一次
+  forward() 时失败。
+- `tests/gpu/test_fi_ops.cpp`（对拍 paged_run vs SDPA，仿照 S3 spike 方法论）、
+  `tests/gpu/test_attn_registry.cpp`（`--attn` 解析/hybrid 路由的纯逻辑，不需要真正跑 kernel）：**均未在真实
+  GPU 上跑过**，是本阶段下一步要做的事，不是已验证的结果。
+
+**本阶段尚未做**（design.md 原定范围里仍缺的部分）：`--attn` 命令行参数解析本身（`validate_attn_backend` 已就
+位，但还没有一个 CLI argv 解析器调用它——这属于 §6.2 launcher，尚未到那个 Phase）；`adjust_config` 的
+auto-backend 选择逻辑（`is_sm100_supported()` 等机器探测，必须在真实 GPU 上写/测）；四种配置下 Phase 3 的
+greedy 对拍（需要 pod）。
 
 ### Phase 5 — 多进程骨架：tokenizer / detokenizer / scheduler(单 rank) / launcher / 最简 HTTP `[Pod]`
 

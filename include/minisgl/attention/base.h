@@ -35,8 +35,26 @@ class AttnBackend {
   virtual void prepare_for_replay(ForwardBatch& /*batch*/) {}
 };
 
-using AttnBackendFactory = std::function<std::unique_ptr<AttnBackend>()>;
+class KVCachePool;  // fwd-declared: kvcache/pool.h
+
+// Every registered backend ("fa", "fi", ...) is constructed from the same four dependencies: the KV pool, the
+// pool's page size (fi.cpp enforces this must be 1; fa tolerates any value), the attention softmax scale, and
+// the engine's token-granular page table. Mirrors python/minisgl/attention/__init__.py's
+// `BackendCreator = Protocol[[ModelConfig], BaseAttnBackend]`, except the dependencies are passed explicitly
+// instead of being pulled from a global ctx (design.md §4.5).
+using AttnBackendFactory =
+    std::function<std::unique_ptr<AttnBackend>(KVCachePool&, int64_t page_size, double softmax_scale, at::Tensor*)>;
 struct AttnBackendTag {};
 using AttnBackendRegistry = Registry<AttnBackendFactory, AttnBackendTag>;
+
+// Splits "fa,fi" into prefill="fa"/decode="fi" and builds a HybridBackend; a plain name builds that backend
+// directly. Mirrors python/minisgl/attention/__init__.py::create_attention_backend. Throws minisgl::Error on
+// an unregistered name or a backend string with more than one comma.
+std::unique_ptr<AttnBackend> create_attention_backend(const std::string& backend, KVCachePool& kv, int64_t page_size,
+                                                       double softmax_scale, at::Tensor* page_table_tokens);
+// Throws minisgl::Error (listing what IS registered) if any comma-separated component of `backend` is not a
+// registered name. Mirrors validate_attn_backend's role in server/args.py: called from CLI argument parsing,
+// before any backend is actually constructed.
+void validate_attn_backend(const std::string& backend);
 
 }  // namespace minisgl

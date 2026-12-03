@@ -1,0 +1,53 @@
+{
+ "flashinfer_version": "0.7.1",
+ "backend": "fa2",
+ "note": "Captured by monkeypatching flashinfer.prefill.get_batch_prefill_module with a recorder and driving BatchPrefillWithPagedKVCacheWrapper.plan() on CPU tensors (no GPU/compilation). Input: qo_indptr=[0,10,25,40], kv_indptr=[0,10,25,40], kv_indices=arange(40), kv_last_page_len=[1,1,1], num_qo_heads=14, num_kv_heads=2, head_dim_qk=64, page_size=1, causal=True.",
+ "plan_positional_args": [
+  {
+   "byte_buffer_numel": 134217728
+  },
+  {
+   "byte_buffer_numel": 8388608
+  },
+  {
+   "byte_buffer_numel": 8388608
+  },
+  {
+   "int32_tensor": [
+    0,
+    10,
+    25,
+    40
+   ]
+  },
+  {
+   "int32_tensor": [
+    0,
+    10,
+    25,
+    40
+   ]
+  },
+  {
+   "int32_tensor": [
+    10,
+    15,
+    15
+   ]
+  },
+  40,
+  3,
+  14,
+  2,
+  1,
+  false,
+  64,
+  64,
+  true,
+  -1,
+  -1,
+  false,
+  0,
+  0
+ ]
+}
