@@ -1,11 +1,12 @@
 // Oracle for kernels::kernels::fi::plan/paged_run against torch's SDPA, mirroring S3's spike methodology
 // (docs/spikes.md §S3) but through the production adapter (include/minisgl/kernels/fi_ops.h) instead of a
 // one-off driver. Needs the A10G pod: MINISGL_SITE_PACKAGES must hold a flashinfer_jit_cache with the
-// "fa2"/bf16/head_dim=64 batch-prefill module this adapter loads (see fi_ops.cpp's init()). This file has
-// never been run (design.md §9 Phase 4 is not GPU-available in this session) -- it is the natural next
-// executable artifact once a pod is available, not a result.
+// "fa2"/bf16/head_dim=64 batch-prefill module this adapter loads (see fi_ops.cpp's init()). Passed on an A10G
+// (sm_86) pod (design.md §9 Phase 4): this is what confirmed paged_run()'s 29-arg layout (see fi_ops.h).
 #include <gtest/gtest.h>
 #include <torch/torch.h>
+
+#include <ATen/cuda/CUDAContext.h>
 
 #include <cmath>
 
@@ -77,7 +78,7 @@ TEST_F(FiOps, PagedRunMatchesSdpaForASingleUncachedPrefill) {
   ra.causal = true;
   ra.sm_scale = std::pow(static_cast<double>(hd), -0.5);
   fi::paged_run(plan_info, ra);
-  at::cuda::device_synchronize();
+  C10_CUDA_CHECK(cudaDeviceSynchronize());
 
   // Reference: plain causal SDPA with GQA expansion, float32.
   auto qf = q.to(at::kFloat).permute({1, 0, 2});                                   // [nqo, L, hd]

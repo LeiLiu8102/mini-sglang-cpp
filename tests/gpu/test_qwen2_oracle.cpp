@@ -150,7 +150,9 @@ TinyEngine& engine() {
 TEST(Qwen2Oracle, GreedyGenerationMatchesPythonExactly) {
   const char* model_env = std::getenv("MINISGL_MODEL_SNAPSHOT");
   const char* golden_env = std::getenv("MINISGL_GOLDEN_FILE");
-  if (!model_env || !golden_env) GTEST_SKIP() << "set MINISGL_MODEL_SNAPSHOT and MINISGL_GOLDEN_FILE to run the oracle comparison";
+  if (!model_env || !*model_env || !golden_env || !*golden_env) {
+    GTEST_SKIP() << "set MINISGL_MODEL_SNAPSHOT and MINISGL_GOLDEN_FILE to run the oracle comparison";
+  }
 
   std::ifstream f(golden_env);
   ASSERT_TRUE(f.good()) << golden_env;

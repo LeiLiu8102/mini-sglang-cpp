@@ -58,14 +58,12 @@ struct DL {
 // no sliding window / logits-soft-cap: the one module configuration every model in this repo's golden
 // configs needs (design.md §5.3(b) deliberately does not implement JIT compilation of other combinations).
 //
-// UNVERIFIED pending the A10G pod (design.md §9 Phase 4): the directory-name suffix for this module variant.
-// flashinfer's internal uri for the "fa2" batch-prefill module used here is built with
-// paged_kv_stride_mode="equal" (see _gen_batch_prefill_primary_module in flashinfer/jit/attention/modules.py),
-// which appends "_kv_stride_equal" to the base get_batch_prefill_uri() string before it becomes a JitSpec /
-// build-output directory name -- but the FACTORY FUNCTION's @functools.cache key (and thus, possibly, the
-// precompiled flashinfer-jit-cache's on-disk directory name) uses the base uri WITHOUT that suffix. Which one
-// matches the shipped jit_cache tree can only be confirmed by `ls` on the pod; both are tried here, in that
-// order, and whichever exists is used.
+// CONFIRMED on the A10G pod (design.md §9 Phase 4): the shipped flashinfer-jit-cache tree always uses the
+// "_kv_stride_equal"-suffixed directory name (paged_kv_stride_mode="equal", see _gen_batch_prefill_primary_module
+// in flashinfer/jit/attention/modules.py) -- e.g.
+// providers/sm80/jit_cache/batch_prefill_with_kv_cache_..._head_dim_qk_128_head_dim_vo_128_..._kv_stride_equal/.
+// The unsuffixed candidate below is kept only as a defensive fallback for a future flashinfer-jit-cache release
+// that might drop the suffix; it has never been observed to exist.
 std::string batch_prefill_uri(int64_t head_dim_qk, int64_t head_dim_vo) {
   return "batch_prefill_with_kv_cache_dtype_q_bf16_dtype_kv_bf16_dtype_o_bf16_dtype_idx_i32_head_dim_qk_" +
          std::to_string(head_dim_qk) + "_head_dim_vo_" + std::to_string(head_dim_vo) +

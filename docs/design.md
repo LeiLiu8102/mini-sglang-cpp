@@ -859,21 +859,23 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 - **Greedy 生成对拍**：Qwen2.5-0.5B，20 个 prompt × 64 token，~~C++ 与 Python 版输出 token 序列完全一致~~。**（允许在某一步两侧 top-1/top-2 margin 都很小时 token 分叉：生成 golden 时记录每步 margin，比较时任一侧 margin 低于阈值就放过该步并停止继续比较该 case 的后续 token——自回归下分叉后必然不同，继续比较没有意义。实测 20 case×64 步里 6 处命中此豁免，0 处真实不一致。）**
 - 显存：`compute-sanitizer --tool memcheck` 跑一次完整生成无报错。
 
-### Phase 4 — 另一个 attention backend + hybrid `[Pod]` 🚧 **代码已写，未在 GPU 上验证**（无 pod 时先完成的非 GPU 部分，见下）
+### Phase 4 — 另一个 attention backend + hybrid `[Pod]` 🚧 **核心适配层已在 A10G 上跑通，CLI/auto-select 仍未做**
 
 内容：实现 `fa` 与 `fi` 中尚未做的那个（§5.3 (b) 的 plan 适配层），`HybridBackend`，`--attn` 解析与 `adjust_config`。
 验收：`fa`、`fi`、`fa,fi`、`fi,fa` 四种配置，Phase 3 的 greedy 对拍全部通过；FlashInfer `plan` 参数 golden test 通过。
 
-**已完成（2026-12-02，无 pod 时在 Mac 上做的准备工作）**：
+**已完成并在 A10G pod 上验证通过（2026-12-03）**：
 - `include/minisgl/kernels/fi_ops.h` + `src/kernels/fi_ops.cpp`：`plan()`/`paged_run()` 的 tvm-ffi 适配层。
   `plan()` 的 20 个参数**双重验证**：(1) 下载真实 `flashinfer-python==0.7.1` wheel，monkeypatch
   `get_batch_prefill_module` 录制 `BatchPrefillWithPagedKVCacheWrapper.plan()` 实际传给底层模块的位置参数（纯
   Python 侧，不需要 GPU/编译），固化为 `tests/golden/fi/plan_args.json`；(2) 与 flashinfer 的
   `BatchPrefillWithKVCachePlan` TVM_FFI_DLL_EXPORT_TYPED_FUNC 签名（`batch_prefill_jit_binding.cu`）逐参数对
-  照，两者一致。`paged_run()` 的 29 个参数**只做了源码核对**（读 `prefill.py` 的 fa2 分支 + `.cu` 签名），
-  **没有**像 `plan()` 一样被 monkeypatch 实测过（`paged_run` 在 Python 侧的真实入口是
-  `@register_custom_op` 包装的 49 参数函数，monkeypatch 只能录到这一层，录不到它内部转发给底层模块的子
-  集）——这是本阶段遗留的最大未闭合风险点，**必须在 pod 上跑 `tests/gpu/test_fi_ops.cpp` 确认**。
+  照，两者一致。`paged_run()` 的 29 个参数原本**只做了源码核对**（读 `prefill.py` 的 fa2 分支 + `.cu`
+  签名），现已在 A10G（sm_86）pod 上用 `tests/gpu/test_fi_ops.cpp` 实测确认：单请求、无缓存命中的 prefill
+  场景下，`plan()`+`paged_run()` 的输出与 `torch::scaled_dot_product_attention`（causal、GQA 展开）在 bf16
+  误差范围内一致。`jit_cache` 目录名的 `_kv_stride_equal` 后缀歧义也已确认：pod 上的
+  `flashinfer_jit_cache` 实际铺出来的目录**总是带这个后缀**（`ls` 核实），适配层原来写的"两种都试"逻辑里，
+  带后缀的候选永远先命中，未带后缀的分支保留作为未来版本的防御性兜底，但从未真正被用到。
 - `include/minisgl/attention/fi.h` + `src/attention/fi.cpp`：`FlashInferBackend`/`FIMetadata`，只实现原版
   `use_tensor_cores=true`（即走 `BatchPrefillWithPagedKVCacheWrapper`）的路径——本仓库 golden configs 里的
   GQA 比例（Qwen2.5-0.5B 7:1、Llama-3.1-8B 4:1、Qwen3 4:1/8:1）全部 ≥4，原版的 `use_tensor_cores` 判断
@@ -889,13 +891,22 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
   库）里注册 `"fa"`/`"fi"`；`"fi"` 的 `page_size != 1` 检查放在注册的构造 lambda 里，在构造期而不是第一次
   forward() 时失败。
 - `tests/gpu/test_fi_ops.cpp`（对拍 paged_run vs SDPA，仿照 S3 spike 方法论）、
-  `tests/gpu/test_attn_registry.cpp`（`--attn` 解析/hybrid 路由的纯逻辑，不需要真正跑 kernel）：**均未在真实
-  GPU 上跑过**，是本阶段下一步要做的事，不是已验证的结果。
+  `tests/gpu/test_attn_registry.cpp`（`--attn` 解析/hybrid 路由的纯逻辑，不需要真正跑 kernel）：**均已在
+  A10G pod 上跑通**（`ctest` 120/121，唯一跳过的是需要本地模型快照的 Phase 3 `test_qwen2_oracle`）。
+  过程中发现并修了两个真实 bug：(1) `validate_attn_backend` 原来只按逗号切分逐个校验每个 backend 名字，
+  没检查逗号数量本身，导致 `"fa,fi,fa"` 这种非法输入不会被拒绝（`create_attention_backend` 里原有的逗号数
+  检查现在挪到了 `validate_attn_backend` 里，因为后者也该独立可用，比如将来 CLI 解析只想校验不想构造）；
+  (2) `test_qwen2_oracle.cpp`：`MINISGL_MODEL_SNAPSHOT`/`MINISGL_GOLDEN_FILE` 未设置时 CMake 传的是空字符
+  串而不是真的 unset，`std::getenv` 返回非空指针指向 `""`，导致 `GTEST_SKIP` 的判断条件被绕过，报了一个
+  无关的"cannot open /config.json"错误而不是干净跳过——改成同时检查指针非空和字符串非空。
+- `tests/gpu/test_fi_ops.cpp` 的 `at::cuda::device_synchronize()` 编译不过（该 API 不存在于这个 libtorch
+  版本），改成 `C10_CUDA_CHECK(cudaDeviceSynchronize())`。
 
-**本阶段尚未做**（design.md 原定范围里仍缺的部分）：`--attn` 命令行参数解析本身（`validate_attn_backend` 已就
-位，但还没有一个 CLI argv 解析器调用它——这属于 §6.2 launcher，尚未到那个 Phase）；`adjust_config` 的
-auto-backend 选择逻辑（`is_sm100_supported()` 等机器探测，必须在真实 GPU 上写/测）；四种配置下 Phase 3 的
-greedy 对拍（需要 pod）。
+**本阶段尚未做**：`--attn` 命令行参数解析本身（`validate_attn_backend` 已就位，但还没有一个 CLI argv
+解析器调用它——这属于 §6.2 launcher，尚未到那个 Phase）；`adjust_config` 的 auto-backend 选择逻辑
+（`is_sm100_supported()` 等机器探测，必须在真实 GPU 上写/测）；四种配置（`fa`/`fi`/`fa,fi`/`fi,fa`）下 Phase 3
+的 greedy 对拍——这次拿到的 pod 是全新实例，没有缓存任何 HF 模型快照，下载模型超出了这次验证的范围，留给
+下次。
 
 ### Phase 5 — 多进程骨架：tokenizer / detokenizer / scheduler(单 rank) / launcher / 最简 HTTP `[Pod]`
 

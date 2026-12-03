@@ -18,15 +18,15 @@
 //    batch_prefill_jit_binding.cu, which `self._cached_module.plan` forwards to UNWRAPPED. Both give the
 //    same 20 args in the same order.
 //
-//  - paged_run()'s 29-arg layout is SOURCE-DERIVED ONLY, not probe-verified: unlike plan, `paged_run` is a
+//  - paged_run()'s 29-arg layout was originally SOURCE-DERIVED ONLY: unlike plan, `paged_run` is a
 //    `@register_custom_op`-wrapped Python function (49 declared parameters -- the monkeypatch probe
 //    recorded a call at THIS layer, confirming the 49-arg Python-level construction in prefill.py but
 //    saying nothing about what happens after, since the fake module bypassed the real wrapper's body).
-//    Reading that wrapper's `fa2` branch shows it forwards a specific 29-arg positional subset to the raw
+//    Reading that wrapper's `fa2` branch showed it forwards a specific 29-arg positional subset to the raw
 //    module-level `paged_run` (the actual TVM_FFI_DLL_EXPORT_TYPED_FUNC(paged_run, ...) this adapter calls
-//    directly, bypassing the Python layer entirely). The 29-arg list below matches both that call site and
-//    the raw .cu signature + its fa2 ADDITIONAL_FUNC_PARAMS expansion, but has not been executed against a
-//    real loaded module. MUST be confirmed on the A10G pod (design.md §9 Phase 4) before trusting results.
+//    directly, bypassing the Python layer entirely). This 29-arg list is now CONFIRMED: tests/gpu/test_fi_ops.cpp
+//    ran it against a real loaded module on an A10G (sm_86) pod and matched torch's scaled_dot_product_attention
+//    within bf16 tolerance (design.md §9 Phase 4).
 #include <ATen/ATen.h>
 
 #include <cstdint>
