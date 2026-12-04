@@ -1,0 +1,804 @@
+{
+ "models": [
+  {
+   "model_id": "Qwen/Qwen2.5-0.5B-Instruct",
+   "bos_token": "",
+   "eos_token": "<|im_end|>",
+   "cases": [
+    {
+     "messages": [
+      {
+       "role": "system",
+       "content": "You are a helpful assistant."
+      },
+      {
+       "role": "user",
+       "content": "Hello, how are you?"
+      },
+      {
+       "role": "assistant",
+       "content": "I am doing well, thank you!"
+      },
+      {
+       "role": "user",
+       "content": "你好，今天天气怎么样？"
+      }
+     ],
+     "expected_prompt": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello, how are you?<|im_end|>\n<|im_start|>assistant\nI am doing well, thank you!<|im_end|>\n<|im_start|>user\n你好，今天天气怎么样？<|im_end|>\n<|im_start|>assistant\n",
+     "expected_ids": [
+      151644,
+      8948,
+      198,
+      2610,
+      525,
+      264,
+      10950,
+      17847,
+      13,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      9707,
+      11,
+      1246,
+      525,
+      498,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198,
+      40,
+      1079,
+      3730,
+      1632,
+      11,
+      9702,
+      498,
+      0,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      108386,
+      3837,
+      100644,
+      104307,
+      104472,
+      11319,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+     ]
+    },
+    {
+     "messages": [
+      {
+       "role": "user",
+       "content": "What is 2+2?"
+      }
+     ],
+     "expected_prompt": "<|im_start|>system\nYou are Qwen, created by Alibaba Cloud. You are a helpful assistant.<|im_end|>\n<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n",
+     "expected_ids": [
+      151644,
+      8948,
+      198,
+      2610,
+      525,
+      1207,
+      16948,
+      11,
+      3465,
+      553,
+      54364,
+      14817,
+      13,
+      1446,
+      525,
+      264,
+      10950,
+      17847,
+      13,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      3838,
+      374,
+      220,
+      17,
+      10,
+      17,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+     ]
+    },
+    {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Respond only in emoji. 😀"
+      },
+      {
+       "role": "user",
+       "content": "How's the weather?"
+      },
+      {
+       "role": "assistant",
+       "content": "☀️🌤️"
+      },
+      {
+       "role": "user",
+       "content": "And tomorrow?"
+      },
+      {
+       "role": "assistant",
+       "content": "🌧️"
+      },
+      {
+       "role": "user",
+       "content": "Thanks! 谢谢！"
+      }
+     ],
+     "expected_prompt": "<|im_start|>system\nRespond only in emoji. 😀<|im_end|>\n<|im_start|>user\nHow's the weather?<|im_end|>\n<|im_start|>assistant\n☀️🌤️<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n🌧️<|im_end|>\n<|im_start|>user\nThanks! 谢谢！<|im_end|>\n<|im_start|>assistant\n",
+     "expected_ids": [
+      151644,
+      8948,
+      198,
+      65354,
+      1172,
+      304,
+      42365,
+      13,
+      90316,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      4340,
+      594,
+      279,
+      9104,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198,
+      144668,
+      30543,
+      147918,
+      30543,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      3036,
+      16577,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198,
+      147919,
+      30543,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      12658,
+      0,
+      8908,
+      108,
+      95,
+      99757,
+      6313,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+     ]
+    }
+   ]
+  },
+  {
+   "model_id": "Qwen/Qwen3-0.6B",
+   "bos_token": "",
+   "eos_token": "<|im_end|>",
+   "cases": [
+    {
+     "messages": [
+      {
+       "role": "system",
+       "content": "You are a helpful assistant."
+      },
+      {
+       "role": "user",
+       "content": "Hello, how are you?"
+      },
+      {
+       "role": "assistant",
+       "content": "I am doing well, thank you!"
+      },
+      {
+       "role": "user",
+       "content": "你好，今天天气怎么样？"
+      }
+     ],
+     "expected_prompt": "<|im_start|>system\nYou are a helpful assistant.<|im_end|>\n<|im_start|>user\nHello, how are you?<|im_end|>\n<|im_start|>assistant\nI am doing well, thank you!<|im_end|>\n<|im_start|>user\n你好，今天天气怎么样？<|im_end|>\n<|im_start|>assistant\n",
+     "expected_ids": [
+      151644,
+      8948,
+      198,
+      2610,
+      525,
+      264,
+      10950,
+      17847,
+      13,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      9707,
+      11,
+      1246,
+      525,
+      498,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198,
+      40,
+      1079,
+      3730,
+      1632,
+      11,
+      9702,
+      498,
+      0,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      108386,
+      3837,
+      100644,
+      104307,
+      104472,
+      11319,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+     ]
+    },
+    {
+     "messages": [
+      {
+       "role": "user",
+       "content": "What is 2+2?"
+      }
+     ],
+     "expected_prompt": "<|im_start|>user\nWhat is 2+2?<|im_end|>\n<|im_start|>assistant\n",
+     "expected_ids": [
+      151644,
+      872,
+      198,
+      3838,
+      374,
+      220,
+      17,
+      10,
+      17,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+     ]
+    },
+    {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Respond only in emoji. 😀"
+      },
+      {
+       "role": "user",
+       "content": "How's the weather?"
+      },
+      {
+       "role": "assistant",
+       "content": "☀️🌤️"
+      },
+      {
+       "role": "user",
+       "content": "And tomorrow?"
+      },
+      {
+       "role": "assistant",
+       "content": "🌧️"
+      },
+      {
+       "role": "user",
+       "content": "Thanks! 谢谢！"
+      }
+     ],
+     "expected_prompt": "<|im_start|>system\nRespond only in emoji. 😀<|im_end|>\n<|im_start|>user\nHow's the weather?<|im_end|>\n<|im_start|>assistant\n☀️🌤️<|im_end|>\n<|im_start|>user\nAnd tomorrow?<|im_end|>\n<|im_start|>assistant\n🌧️<|im_end|>\n<|im_start|>user\nThanks! 谢谢！<|im_end|>\n<|im_start|>assistant\n",
+     "expected_ids": [
+      151644,
+      8948,
+      198,
+      65354,
+      1172,
+      304,
+      42365,
+      13,
+      90316,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      4340,
+      594,
+      279,
+      9104,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198,
+      144668,
+      30543,
+      147918,
+      30543,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      3036,
+      16577,
+      30,
+      151645,
+      198,
+      151644,
+      77091,
+      198,
+      147919,
+      30543,
+      151645,
+      198,
+      151644,
+      872,
+      198,
+      12658,
+      0,
+      8908,
+      108,
+      95,
+      99757,
+      6313,
+      151645,
+      198,
+      151644,
+      77091,
+      198
+     ]
+    }
+   ]
+  },
+  {
+   "model_id": "NousResearch/Meta-Llama-3.1-8B-Instruct",
+   "bos_token": "<|begin_of_text|>",
+   "eos_token": "<|eot_id|>",
+   "cases": [
+    {
+     "messages": [
+      {
+       "role": "system",
+       "content": "You are a helpful assistant."
+      },
+      {
+       "role": "user",
+       "content": "Hello, how are you?"
+      },
+      {
+       "role": "assistant",
+       "content": "I am doing well, thank you!"
+      },
+      {
+       "role": "user",
+       "content": "你好，今天天气怎么样？"
+      }
+     ],
+     "expected_prompt": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nYou are a helpful assistant.<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHello, how are you?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\nI am doing well, thank you!<|eot_id|><|start_header_id|>user<|end_header_id|>\n\n你好，今天天气怎么样？<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+     "expected_ids": [
+      128000,
+      128000,
+      128006,
+      9125,
+      128007,
+      271,
+      2675,
+      527,
+      264,
+      11190,
+      18328,
+      13,
+      128009,
+      128006,
+      882,
+      128007,
+      271,
+      9906,
+      11,
+      1268,
+      527,
+      499,
+      30,
+      128009,
+      128006,
+      78191,
+      128007,
+      271,
+      40,
+      1097,
+      3815,
+      1664,
+      11,
+      9901,
+      499,
+      0,
+      128009,
+      128006,
+      882,
+      128007,
+      271,
+      57668,
+      53901,
+      3922,
+      110916,
+      36827,
+      102146,
+      104237,
+      91985,
+      11571,
+      128009,
+      128006,
+      78191,
+      128007,
+      271
+     ]
+    },
+    {
+     "messages": [
+      {
+       "role": "user",
+       "content": "What is 2+2?"
+      }
+     ],
+     "expected_prompt": "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\nWhat is 2+2?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+     "expected_ids": [
+      128000,
+      128000,
+      128006,
+      882,
+      128007,
+      271,
+      3923,
+      374,
+      220,
+      17,
+      10,
+      17,
+      30,
+      128009,
+      128006,
+      78191,
+      128007,
+      271
+     ]
+    },
+    {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Respond only in emoji. 😀"
+      },
+      {
+       "role": "user",
+       "content": "How's the weather?"
+      },
+      {
+       "role": "assistant",
+       "content": "☀️🌤️"
+      },
+      {
+       "role": "user",
+       "content": "And tomorrow?"
+      },
+      {
+       "role": "assistant",
+       "content": "🌧️"
+      },
+      {
+       "role": "user",
+       "content": "Thanks! 谢谢！"
+      }
+     ],
+     "expected_prompt": "<|begin_of_text|><|start_header_id|>system<|end_header_id|>\n\nRespond only in emoji. 😀<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nHow's the weather?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n☀️🌤️<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nAnd tomorrow?<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n🌧️<|eot_id|><|start_header_id|>user<|end_header_id|>\n\nThanks! 谢谢！<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n",
+     "expected_ids": [
+      128000,
+      128000,
+      128006,
+      9125,
+      128007,
+      271,
+      66454,
+      1193,
+      304,
+      43465,
+      13,
+      91416,
+      128009,
+      128006,
+      882,
+      128007,
+      271,
+      4438,
+      596,
+      279,
+      9282,
+      30,
+      128009,
+      128006,
+      78191,
+      128007,
+      271,
+      18107,
+      222,
+      31643,
+      9468,
+      234,
+      97,
+      31643,
+      128009,
+      128006,
+      882,
+      128007,
+      271,
+      3112,
+      16986,
+      30,
+      128009,
+      128006,
+      78191,
+      128007,
+      271,
+      9468,
+      234,
+      100,
+      31643,
+      128009,
+      128006,
+      882,
+      128007,
+      271,
+      12947,
+      0,
+      111370,
+      95,
+      109122,
+      6447,
+      128009,
+      128006,
+      78191,
+      128007,
+      271
+     ]
+    }
+   ]
+  },
+  {
+   "model_id": "mistralai/Mistral-7B-Instruct-v0.3",
+   "bos_token": "<s>",
+   "eos_token": "</s>",
+   "cases": [
+    {
+     "messages": [
+      {
+       "role": "system",
+       "content": "You are a helpful assistant."
+      },
+      {
+       "role": "user",
+       "content": "Hello, how are you?"
+      },
+      {
+       "role": "assistant",
+       "content": "I am doing well, thank you!"
+      },
+      {
+       "role": "user",
+       "content": "你好，今天天气怎么样？"
+      }
+     ],
+     "expected_prompt": "<s>[INST] Hello, how are you?[/INST] I am doing well, thank you!</s>[INST] You are a helpful assistant.\n\n你好，今天天气怎么样？[/INST]",
+     "expected_ids": [
+      1,
+      1,
+      3,
+      23325,
+      29493,
+      1678,
+      1228,
+      1136,
+      29572,
+      4,
+      1083,
+      1605,
+      3316,
+      1930,
+      29493,
+      7747,
+      1136,
+      29576,
+      2,
+      3,
+      1763,
+      1228,
+      1032,
+      11633,
+      14660,
+      29491,
+      781,
+      781,
+      30151,
+      30298,
+      29692,
+      31084,
+      30122,
+      30122,
+      31395,
+      32169,
+      30565,
+      30443,
+      30539,
+      4
+     ]
+    },
+    {
+     "messages": [
+      {
+       "role": "user",
+       "content": "What is 2+2?"
+      }
+     ],
+     "expected_prompt": "<s>[INST] What is 2+2?[/INST]",
+     "expected_ids": [
+      1,
+      1,
+      3,
+      2592,
+      1117,
+      29473,
+      29518,
+      29574,
+      29518,
+      29572,
+      4
+     ]
+    },
+    {
+     "messages": [
+      {
+       "role": "system",
+       "content": "Respond only in emoji. 😀"
+      },
+      {
+       "role": "user",
+       "content": "How's the weather?"
+      },
+      {
+       "role": "assistant",
+       "content": "☀️🌤️"
+      },
+      {
+       "role": "user",
+       "content": "And tomorrow?"
+      },
+      {
+       "role": "assistant",
+       "content": "🌧️"
+      },
+      {
+       "role": "user",
+       "content": "Thanks! 谢谢！"
+      }
+     ],
+     "expected_prompt": "<s>[INST] How's the weather?[/INST] ☀️🌤️</s>[INST] And tomorrow?[/INST] 🌧️</s>[INST] Respond only in emoji. 😀\n\nThanks! 谢谢！[/INST]",
+     "expected_ids": [
+      1,
+      1,
+      3,
+      2370,
+      29510,
+      29481,
+      1040,
+      8854,
+      29572,
+      4,
+      29473,
+      997,
+      923,
+      899,
+      29864,
+      1011,
+      930,
+      911,
+      935,
+      29864,
+      2,
+      3,
+      1783,
+      11527,
+      29572,
+      4,
+      29473,
+      1011,
+      930,
+      911,
+      938,
+      29864,
+      2,
+      3,
+      2760,
+      20339,
+      1633,
+      1065,
+      1645,
+      28581,
+      29491,
+      29473,
+      31343,
+      781,
+      781,
+      23661,
+      29576,
+      29473,
+      32407,
+      32407,
+      30035,
+      4
+     ]
+    }
+   ]
+  }
+ ]
+}

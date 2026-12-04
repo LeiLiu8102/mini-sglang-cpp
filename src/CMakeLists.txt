@@ -6,6 +6,7 @@ add_subdirectory(radix)
 add_subdirectory(sched_core)
 add_subdirectory(models)
 add_subdirectory(weights)
+add_subdirectory(tokenizer)
 
 if(MINISGL_BUILD_GPU)
   add_subdirectory(kernels)
