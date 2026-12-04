@@ -13,6 +13,7 @@ if(MINISGL_BUILD_GPU)
   add_subdirectory(kvcache)
   add_subdirectory(attention)
   add_subdirectory(layers)
+  add_subdirectory(engine)
 endif()
 
 # Test helper used by tests/interop (not part of the product).

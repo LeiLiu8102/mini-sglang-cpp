@@ -15,6 +15,7 @@ struct SamplingParams {            // python/minisgl/core.py
   bool ignore_eos = false;
   int64_t max_tokens = 1024;
   bool operator==(const SamplingParams&) const = default;
+  bool is_greedy() const { return (temperature <= 0.0 || top_k == 1) && top_p == 1.0; }
 };
 
 // ---------------- backend (tokenizer -> scheduler) ----------------
