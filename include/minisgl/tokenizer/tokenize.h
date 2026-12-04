@@ -40,6 +40,9 @@ class TokenizeManager {
   TokenizeManager(TokenizeManager&&) = delete;
 
   TokenId eos_token_id() const { return eos_token_id_; }
+  // Shared with DetokenizeManager by the tokenizer worker process (python/minisgl/tokenizer/server.py's
+  // tokenize_worker constructs exactly one tokenizer and hands it to both managers).
+  tokenizers::Tokenizer& tokenizer() { return *tok_; }
 
   // One result per TokenizeMsg, in order (matches Python's per-message loop; design.md §6.5 notes batching is a
   // TODO upstream too, not something this port needs to add).
