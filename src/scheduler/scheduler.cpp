@@ -1,4 +1,4 @@
-#include "minisgl/engine/scheduler.h"
+#include "minisgl/scheduler/scheduler.h"
 
 namespace minisgl {
 

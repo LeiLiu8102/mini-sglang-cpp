@@ -14,6 +14,7 @@ if(MINISGL_BUILD_GPU)
   add_subdirectory(attention)
   add_subdirectory(layers)
   add_subdirectory(engine)
+  add_subdirectory(scheduler)
 endif()
 
 # Test helper used by tests/interop (not part of the product).

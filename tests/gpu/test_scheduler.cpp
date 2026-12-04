@@ -15,7 +15,7 @@
 #include <fstream>
 
 #include "minisgl/common/log.h"
-#include "minisgl/engine/scheduler.h"
+#include "minisgl/scheduler/scheduler.h"
 
 using namespace minisgl;
 using json = nlohmann::json;
