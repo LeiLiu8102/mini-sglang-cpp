@@ -59,3 +59,49 @@ if(MINISGL_BUILD_TESTS)
   set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(googletest)
 endif()
+
+# --- tokenizers-cpp: Populate only, build the Rust crate ourselves, compile only huggingface_tokenizer.cc.
+# NOT add_subdirectory(): its own CMakeLists vendors sentencepiece + a msgpack-cxx target that collides with our
+# own `minisgl_msgpack` target name, and pulls in RWKV/sentencepiece support we never use (design.md §5.4,
+# docs/spikes.md S5 point 2 "待决"). We instead drive its rust/ crate directly with plain `cargo build --release`.
+find_program(MINISGL_CARGO cargo)
+if(NOT MINISGL_CARGO)
+  message(FATAL_ERROR "cargo not found; tokenizers-cpp needs a Rust toolchain (see docs/design.md §5.4)")
+endif()
+FetchContent_Declare(tokenizers_cpp GIT_REPOSITORY https://github.com/mlc-ai/tokenizers-cpp.git GIT_TAG main
+                     GIT_SHALLOW ON SOURCE_SUBDIR _no_cmake_)
+FetchContent_MakeAvailable(tokenizers_cpp)
+set(MINISGL_TOKENIZERS_C_TARGET_DIR ${CMAKE_CURRENT_BINARY_DIR}/tokenizers_c_target)
+set(MINISGL_TOKENIZERS_C_LIB ${MINISGL_TOKENIZERS_C_TARGET_DIR}/release/libtokenizers_c.a)
+add_custom_command(OUTPUT ${MINISGL_TOKENIZERS_C_LIB}
+                   COMMAND ${CMAKE_COMMAND} -E env CARGO_TARGET_DIR=${MINISGL_TOKENIZERS_C_TARGET_DIR}
+                           ${MINISGL_CARGO} build --release
+                   WORKING_DIRECTORY ${tokenizers_cpp_SOURCE_DIR}/rust
+                   COMMENT "Building tokenizers-cpp's Rust crate (tokenizers_c)")
+add_custom_target(minisgl_tokenizers_c_build DEPENDS ${MINISGL_TOKENIZERS_C_LIB})
+add_library(minisgl_tokenizers_c STATIC IMPORTED)
+set_target_properties(minisgl_tokenizers_c PROPERTIES IMPORTED_LOCATION ${MINISGL_TOKENIZERS_C_LIB})
+add_dependencies(minisgl_tokenizers_c minisgl_tokenizers_c_build)
+add_library(minisgl_tokenizers STATIC ${tokenizers_cpp_SOURCE_DIR}/src/huggingface_tokenizer.cc)
+target_include_directories(minisgl_tokenizers PUBLIC ${tokenizers_cpp_SOURCE_DIR}/include)
+target_link_libraries(minisgl_tokenizers PUBLIC minisgl_tokenizers_c ${CMAKE_DL_LIBS})
+
+# --- minja (header-only Jinja subset, used for chat template rendering). Populate only: its CMakeLists runs
+# Python venv setup + pip install at configure time when MINJA_TEST_ENABLED (default ON) -- see docs/spikes.md S5.
+# google/minja is archived; the maintained fork (used by llama.cpp) is ochafik/minja.
+FetchContent_Declare(minja GIT_REPOSITORY https://github.com/ochafik/minja.git GIT_TAG main GIT_SHALLOW ON
+                     SOURCE_SUBDIR _no_cmake_)
+FetchContent_MakeAvailable(minja)
+add_library(minisgl_minja INTERFACE)
+target_include_directories(minisgl_minja SYSTEM INTERFACE ${minja_SOURCE_DIR}/include)
+
+# --- Drogon (HTTP server, design.md §6.1). A real add_subdirectory build (not header-only); trantor is its one
+# git submodule. ORM/examples/ctl disabled: we only need the HTTP server, and disabling ORM skips any
+# postgres/mysql/sqlite dev-header requirements.
+set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+set(BUILD_ORM OFF CACHE BOOL "" FORCE)
+set(BUILD_CTL OFF CACHE BOOL "" FORCE)
+set(BUILD_TESTING OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(drogon GIT_REPOSITORY https://github.com/drogonframework/drogon.git GIT_TAG v1.9.14
+                     GIT_SHALLOW ON GIT_SUBMODULES "trantor")
+FetchContent_MakeAvailable(drogon)
