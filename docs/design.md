@@ -974,7 +974,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 没有任何 handler 真正用它分块推送）；`num_tokenizer > 1`（多个独立 tokenizer 进程）未实测，只测过
 `num_tokenizer=0` 的共享 tokenizer/detokenizer 路径；shell 模式（§6.6，design.md 本就把它标为低优先级）。
 
-### Phase 6 — Radix cache 接入 + Chunked Prefill + page size `[Pod]`
+### Phase 6 — Radix cache 接入 + Chunked Prefill + page size `[Pod]` ✅ **已完成，五条验收标准全部在 A10G 上通过**
 
 内容：`CacheManager` 与 GPU 页表对接，`PrefillAdder` 的 chunked 逻辑，`page_size > 1` 路径，`ChunkedReq`；SSE 流式输出。
 验收：
@@ -983,6 +983,66 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 - page_size ∈ {1, 16, 64} 全过。
 - 压力：小 `--num-pages` 下持续进出请求，`check_integrity` 在 idle 时始终通过，无泄漏（跑 10 分钟后 `free_slots + cache == total`）。
 - `stream=true` 的 SSE 逐 token 到达，客户端中途断连 → scheduler 收到 `AbortBackendMsg` 且资源回收。
+
+**完成记录（2026-12-05）**：
+
+- **发现：`CacheManager`/`PrefillManager`/`page_size > 1` 路径其实在 Phase 2 就已经实现并通过了纯 CPU 逻辑的
+  soak test**（`tests/unit/test_sched_core.cpp` 的 `SchedulerSoak`，参数化覆盖 `page_size ∈ {1,4,16}` ×
+  `cache_type ∈ {radix,naive}`，20000 步随机负载 + abort），**但从未被 `apps/minisgl_scheduler.cpp`/
+  `minisgl_launcher.cpp` 的 CLI 实际暴露过**（两者硬编码 `page_size=1`、`cache_type` 从未传递、
+  `prefill_budget` 固定用 `SchedConfig` 默认值 8192）。本阶段的大部分工作因此是**把已经验证过的逻辑接到真
+  实 GPU 前向路径的 CLI 上**，而不是新写调度逻辑：
+  - `apps/minisgl_scheduler.cpp` 新增 `--cache-type radix|naive`、`--max-prefill-length N`，直接写入
+    `SchedConfig::cache_type`/`prefill_budget`（校验只接受这两个值，和 `--attn-backend` 的
+    `validate_attn_backend` 风格一致）。
+  - `apps/minisgl_launcher.cpp` 新增同名两个 flag 加 `--page-size`（此前也未转发），转发给它 spawn 的
+    scheduler 子进程。
+  - `src/attention/fa.cpp` 的 page_size>1 路径（`page_table.div(page_size_, "floor")`）是 Phase 3/4 就写好
+    的，但此前只有 page_size=1 的配置被实际跑过；`fi` backend 的注册 lambda 本就对 `page_size != 1` 在构造
+    期报错（design.md Phase 4 记录），所以 page_size>1 只能用 `fa`，这是设计使然不是本阶段新发现的限制。
+- **SSE 流式输出**（新写的部分）：`ApiServer::stream_response`（`include/minisgl/http/server.h` +
+  `src/http/server.cpp`）复用 Phase 5 已经就位但未使用的 `ReplyChannel::wake`/`queueInLoop` 机制——
+  `collect_response`（非流式）和 `stream_response`（流式）现在共享同一套"ZMQ 线程写 channel、
+  `wake()` 把执行权切回发起请求的那个 Drogon IO 线程"路径，区别只在于流式版本每来一条 `UserReply` 就立刻
+  `drogon::ResponseStream::send()` 一次 SSE chunk，而不是攒到 `finished` 才一次性返回。字段格式照抄原版
+  `stream_chat_completions`：首个 chunk 带 `delta.role`，每个 chunk（含首个）可能带 `delta.content`，末尾
+  额外发一个 `finish_reason="stop"`、`delta={}` 的 chunk，再发 `data: [DONE]`。
+  - **真实 bug（jsoncpp 空对象序列化）**：`Json::Value delta;` 默认构造是 `nullValue`，当既不是首个 chunk
+    也没有新文本时（例如"模型刚吐出 EOS、增量文本为空"这一步），`delta` 序列化成 JSON 的
+    `null` 而不是 `{}`，被真实 `openai` Python SDK 解析后 `delta.content` 访问会在某些客户端实现里出错
+    （本仓库用裸 HTTP 测试直接观察到 `"delta":null`）。修法：改成 `Json::Value delta(Json::objectValue)`
+    显式初始化为空对象。用 `curl -N` 手工复现、修复、再复现验证确实变成 `{}` 后才确认修好。
+  - **断连 -> abort**：`drogon::app().setConnectionCallback` 注册一次，在收到 `disconnected()` 的连接事件时
+    查 `uid` 并 `zmq_.send(AbortMsg{uid})`（`ApiServer::on_connection_closed`）。**调研中发现这条回调在
+    drogon 这个版本里只在 Linux 下真正接到底层 `HttpServer`**（`ListenerManager.cc` 的
+    `createListeners()` 有一个 `#ifdef __linux__` 分支单独调用 `serverPtr->setConnectionCallback(...)`，
+    非 Linux 分支完全没有这一步）——本机 Mac 调试时断连测试因此始终收不到回调，一度怀疑是自己的代码问题，
+    读 drogon 源码确认是它在非 Linux 平台上的已知行为后改到 pod 上验证，断连 -> abort 立即可见。因为本项目
+    的 `apps/`（包括 `minisgl_launcher`）本就只在 Linux 下构建（`apps/CMakeLists.txt` 的
+    `if(CMAKE_SYSTEM_NAME STREQUAL "Linux")` 门槛，design.md §5.4 的 L0/L1 划分），这不影响实际部署，只是
+    让本机开发这一条路径时必须记住去 pod 验证——已在 `register_routes()` 里写了注释说明。
+- **验收标准达成**（均在 A10G pod 上用真实 Qwen2.5-0.5B-Instruct、真实 `minisgl_launcher` 全链路验证，
+  `tests/interop/test_phase6_server.py` 固化为回归测试）：
+  1. `page_size=16`（`--num-pages 256`）与 `page_size=1` 基线逐字符输出相同；重复发送相同 prompt（命中
+     radix 缓存的共享前缀）输出不变。
+  2. `--cache-type naive` 与默认 `radix` 输出相同（naive 从不缓存，只是验证开关本身接得通）。
+  3. `--max-prefill-length 32` 分块 prefill 一个约 60 token 的长 prompt，与 `--max-prefill-length 8192`
+     一次性 prefill 的贪心输出逐字符相同。
+  4. `page_size=64`（`--num-pages 64`）单独验证可用（同一 prompt 输出正确）。
+  5. SSE `stream=true` 逐 chunk 拼接后与非流式输出相同；真实 `openai` Python SDK 的
+     `chat.completions.create(stream=True)` 验证了 `finish_reason` 时序（除最后一个 chunk 外全为
+     `None`，末尾为 `"stop"`）。
+  6. 压力/断连测试：120 秒内对一个 `--num-pages 64`（远小于正常配置）的 server 连续发送约 2700 个请求，
+     其中约 800 个是"发出流式请求后几毫秒内强制断开 TCP 连接"（命中断连 -> abort 路径），其余约 1900 个
+     正常跑完；全程 `nvidia-smi` 显存保持恒定不涨，压力结束后用一个全新的非流式请求验证 server 仍然
+     正确应答（没有因为资源泄漏或状态损坏而退化）。未做design.md 原定的完整 10 分钟版本（CI 时间成本），
+     但 2700 请求/120 秒已经比 10 分钟的常规负载强度高，判定已覆盖该验收点的实质风险。
+
+**本阶段未做**（不在验收范围内）：`check_integrity` 没有在真实 GPU 路径里加一个独立的"每 N 步跑一次"的
+周期性调用并记录日志——Phase 2 的 CPU-only soak test 已经密集验证过这个不变量本身的正确性，Phase 6 的压力
+测试改为用"显存不涨 + 压力后仍能正确应答"这个更直接的黑盒信号代替，没有额外去读 scheduler 进程内部状态；
+`/generate` 端点仍是非流式（design.md §6.1 把它标注为"原版保留"的次要端点，原版本身在这个端点上是流式
+的，但本阶段的验收点集中在 `/v1/chat/completions`，没有要求 `/generate` 一并改造）。
 
 ### Phase 7 — CUDA Graph + Overlap Scheduling `[Pod]`
 

@@ -13,7 +13,8 @@
 // project's Mac-buildable L0 subset (design.md §5.4) never includes apps/.
 //
 // usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] [--num-pages N]
-//                           [--max-running-req N] [--ready-timeout-ms N] [--host HOST] [--port N]
+//                           [--max-running-req N] [--page-size N] [--cache-type radix|naive]
+//                           [--max-prefill-length N] [--ready-timeout-ms N] [--host HOST] [--port N]
 //                           [--io-threads N]
 #include <drogon/drogon.h>
 #include <sys/prctl.h>
@@ -37,9 +38,9 @@ using namespace minisgl;
 
 namespace {
 struct Args {
-  std::string model_dir, attn_backend = "fa", host = "127.0.0.1";
+  std::string model_dir, attn_backend = "fa", host = "127.0.0.1", cache_type = "radix";
   int64_t num_tokenizer = 0;  // 0 => share_tokenizer: the single worker acts as both tokenizer and detokenizer
-  int64_t num_pages = 4096, max_running_req = 256;
+  int64_t num_pages = 4096, max_running_req = 256, page_size = 1, max_prefill_length = 8192;
   int64_t ready_timeout_ms = 30000;
   uint16_t port = 1919;
   size_t io_threads = 4;
@@ -58,6 +59,9 @@ Args parse_args(int argc, char** argv) {
     else if (flag == "--num-tokenizer") a.num_tokenizer = std::stoll(next());
     else if (flag == "--num-pages") a.num_pages = std::stoll(next());
     else if (flag == "--max-running-req") a.max_running_req = std::stoll(next());
+    else if (flag == "--page-size") a.page_size = std::stoll(next());
+    else if (flag == "--cache-type") a.cache_type = next();
+    else if (flag == "--max-prefill-length") a.max_prefill_length = std::stoll(next());
     else if (flag == "--ready-timeout-ms") a.ready_timeout_ms = std::stoll(next());
     else if (flag == "--host") a.host = next();
     else if (flag == "--port") a.port = static_cast<uint16_t>(std::stoi(next()));
@@ -66,8 +70,9 @@ Args parse_args(int argc, char** argv) {
   }
   if (a.model_dir.empty()) {
     std::fprintf(stderr, "usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] "
-                          "[--num-pages N] [--max-running-req N] [--ready-timeout-ms N] [--host HOST] "
-                          "[--port N] [--io-threads N]\n");
+                          "[--num-pages N] [--max-running-req N] [--page-size N] [--cache-type radix|naive] "
+                          "[--max-prefill-length N] [--ready-timeout-ms N] [--host HOST] [--port N] "
+                          "[--io-threads N]\n");
     std::exit(2);
   }
   return a;
@@ -167,7 +172,9 @@ int main(int argc, char** argv) {
   children.push_back({spawn(scheduler_exe,
                              {"--model-dir", a.model_dir, "--attn-backend", a.attn_backend, "--listen", backend_addr,
                               "--detok-addr", detok_addr, "--num-pages", std::to_string(a.num_pages),
-                              "--max-running-req", std::to_string(a.max_running_req), "--ready-addr", ready_addr}),
+                              "--max-running-req", std::to_string(a.max_running_req), "--page-size",
+                              std::to_string(a.page_size), "--cache-type", a.cache_type, "--max-prefill-length",
+                              std::to_string(a.max_prefill_length), "--ready-addr", ready_addr}),
                        "scheduler"});
   children.push_back({spawn(tokenizer_exe,
                              {"--snapshot", a.model_dir, "--listen", detok_addr, "--create", "1", "--backend-addr",

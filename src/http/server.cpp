@@ -3,6 +3,7 @@
 #include <drogon/HttpAppFramework.h>
 #include <drogon/drogon.h>
 #include <trantor/net/EventLoop.h>
+#include <trantor/net/TcpConnection.h>
 
 #include <ctime>
 
@@ -55,6 +56,26 @@ ChatCompletionRequest parse_chat_request(const Json::Value& j) {
 }
 
 drogon::HttpResponsePtr json_response(Json::Value body) { return drogon::HttpResponse::newHttpJsonResponse(std::move(body)); }
+
+// Compact (no newlines inside) so it fits on one "data: ...\n\n" SSE line (python: json.dumps default, also
+// compact since it has no indent= argument).
+std::string compact_json(const Json::Value& j) {
+  Json::StreamWriterBuilder b;
+  b["indentation"] = "";
+  return Json::writeString(b, j);
+}
+
+Json::Value chat_chunk(int64_t uid, const Json::Value& delta, const char* finish_reason) {
+  Json::Value chunk;
+  chunk["id"] = "cmpl-" + std::to_string(uid);
+  chunk["object"] = "text_completion.chunk";
+  Json::Value choice;
+  choice["delta"] = delta;
+  choice["index"] = 0;
+  choice["finish_reason"] = finish_reason ? Json::Value(finish_reason) : Json::Value(Json::nullValue);
+  chunk["choices"].append(choice);
+  return chunk;
+}
 
 drogon::HttpResponsePtr error_response(drogon::HttpStatusCode code, const std::string& msg) {
   Json::Value j;
@@ -113,7 +134,95 @@ void ApiServer::collect_response(int64_t uid, TokenizerMsg request_msg, std::fun
   (*drain)();
 }
 
+void ApiServer::on_connection_closed(const void* conn_key) {
+  int64_t uid;
+  {
+    std::lock_guard lk(conn_uid_mu_);
+    auto it = conn_uid_.find(conn_key);
+    if (it == conn_uid_.end()) return;  // not an SSE connection we're tracking, or already finished
+    uid = it->second;
+    conn_uid_.erase(it);
+  }
+  // python's stream_with_cancellation: a client that disconnects mid-stream still has a live request in the
+  // scheduler, which must be told to stop (design.md Phase 6 acceptance: "客户端中途断连 -> scheduler 收到
+  // AbortBackendMsg 且资源回收"). table_.erase so any reply that was already in flight is dropped rather than
+  // trying to write to a connection that no longer exists.
+  table_.erase(uid);
+  zmq_.send(AbortMsg{uid});
+}
+
+void ApiServer::stream_response(int64_t uid, TokenizerMsg request_msg, const drogon::HttpRequestPtr& req,
+                                drogon::HttpResponseCallback cb,
+                                std::function<std::vector<std::string>(const std::string&, bool)> format_chunk) {
+  auto channel = table_.create(uid);
+  auto* loop = trantor::EventLoop::getEventLoopOfCurrentThread();
+
+  // Track this connection -> uid so a disconnect (detected via the connection callback registered once in
+  // register_routes) can abort the backend request. Keyed by the raw TcpConnection* (not the shared_ptr) so
+  // this map never keeps a dead connection alive.
+  const void* conn_key = nullptr;
+  if (auto conn = req->getConnectionPtr().lock()) {
+    conn_key = conn.get();
+    std::lock_guard lk(conn_uid_mu_);
+    conn_uid_[conn_key] = uid;
+  }
+
+  auto stream_resp = drogon::HttpResponse::newAsyncStreamResponse(
+      [this, uid, channel, conn_key, loop, format_chunk](drogon::ResponseStreamPtr raw_stream) {
+        std::shared_ptr<drogon::ResponseStream> stream(std::move(raw_stream));
+        auto drain = std::make_shared<std::function<void()>>();
+        *drain = [this, uid, channel, conn_key, stream, drain, format_chunk]() {
+          std::deque<UserReply> pending;
+          {
+            std::lock_guard lk(channel->m);
+            std::swap(pending, channel->q);
+          }
+          bool finished = false;
+          for (auto& r : pending) {
+            bool send_ok = true;
+            for (const auto& frame : format_chunk(r.incremental_output, r.finished))
+              send_ok = send_ok && stream->send("data: " + frame + "\n\n");
+            if (!send_ok) {
+              finished = true;  // client gone; on_connection_closed (via the TCP callback) handles the abort
+              break;
+            }
+            if (r.finished) finished = true;
+          }
+          if (finished) {
+            table_.erase(uid);
+            {
+              std::lock_guard lk(conn_uid_mu_);
+              conn_uid_.erase(conn_key);
+            }
+            stream->send("data: [DONE]\n\n");
+            stream->close();
+            (*drain) = nullptr;  // break the self-reference cycle, same reasoning as collect_response
+          }
+        };
+        {
+          std::lock_guard lk(channel->m);
+          channel->wake = [loop, drain]() { loop->queueInLoop([drain]() { if (*drain) (*drain)(); }); };
+        }
+        (*drain)();  // handle replies that arrived between create() and wake-install, same as collect_response
+      });
+  stream_resp->setContentTypeCodeAndCustomString(drogon::CT_CUSTOM, "text/event-stream; charset=utf-8");
+  cb(stream_resp);
+  zmq_.send(request_msg);
+}
+
 void ApiServer::register_routes() {
+  // python's stream_with_cancellation detects a client disconnect via FastAPI's request.is_disconnected()
+  // polled inside the generator; drogon instead reports it as a connection event. Either way the effect is
+  // the same: abort the in-flight backend request so its KV pages get freed (design.md Phase 6 acceptance).
+  // NOTE: drogon's ListenerManager only wires this callback through to the per-listener HttpServer on Linux
+  // (ListenerManager.cc's `#ifdef __linux__` branch); on other platforms (e.g. macOS) it is silently never
+  // invoked. Harmless here -- this project only ships apps/ on Linux (design.md §5.4's L0/L1 split; see
+  // apps/CMakeLists.txt's `if(CMAKE_SYSTEM_NAME STREQUAL "Linux")` gate on minisgl_launcher) -- but it does
+  // mean this disconnect -> abort path is untestable on a Mac dev loop; verify on the pod.
+  drogon::app().setConnectionCallback([this](const trantor::TcpConnectionPtr& conn) {
+    if (conn->disconnected()) on_connection_closed(conn.get());
+  });
+
   drogon::app().registerHandler(
       "/v1",
       [](const drogon::HttpRequestPtr&, std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
@@ -149,12 +258,6 @@ void ApiServer::register_routes() {
           cb(error_response(drogon::k400BadRequest, "either 'messages' or 'prompt' must be provided"));
           return;
         }
-        if (parsed.stream) {
-          cb(error_response(drogon::k400BadRequest,
-                             "stream=true is not yet supported (design.md Phase 5: non-streaming only)"));
-          return;
-        }
-
         const int64_t uid = new_uid();
         SamplingParams sp;
         sp.ignore_eos = parsed.ignore_eos;
@@ -166,6 +269,23 @@ void ApiServer::register_routes() {
         if (parsed.has_prompt) text = parsed.prompt;
         else text = parsed.messages;
         TokenizeMsg tmsg{uid, std::move(text), sp};
+
+        if (parsed.stream) {
+          // python's stream_chat_completions: first chunk carries delta.role, every chunk (incl. the first)
+          // may also carry delta.content, final chunk has finish_reason="stop" and an empty delta.
+          auto first_chunk = std::make_shared<bool>(true);
+          stream_response(uid, std::move(tmsg), req, std::move(cb),
+                          [uid, first_chunk](const std::string& content, bool finished) -> std::vector<std::string> {
+                            Json::Value delta(Json::objectValue);  // must serialize as {} even when empty, not null
+                            if (*first_chunk) { delta["role"] = "assistant"; *first_chunk = false; }
+                            if (!content.empty()) delta["content"] = content;
+                            std::vector<std::string> frames{compact_json(chat_chunk(uid, delta, nullptr))};
+                            if (finished)
+                              frames.push_back(compact_json(chat_chunk(uid, Json::Value(Json::objectValue), "stop")));
+                            return frames;
+                          });
+          return;
+        }
 
         const std::string model = parsed.model;
         collect_response(uid, std::move(tmsg), [cb = std::move(cb), uid, model](std::string content) {

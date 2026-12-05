@@ -4,7 +4,7 @@
 //
 // usage: minisgl_scheduler --model-dir DIR --attn-backend NAME --listen ADDR --detok-addr ADDR
 //                            [--num-pages N] [--max-running-req N] [--page-size N] [--max-seq-len N]
-//                            [--ready-addr ADDR]
+//                            [--cache-type radix|naive] [--max-prefill-length N] [--ready-addr ADDR]
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -20,8 +20,8 @@ using namespace minisgl;
 
 namespace {
 struct Args {
-  std::string model_dir, attn_backend = "fa", listen_addr, detok_addr, ready_addr;
-  int64_t num_pages = 4096, max_running_req = 256, page_size = 1, max_seq_len = 0;
+  std::string model_dir, attn_backend = "fa", listen_addr, detok_addr, ready_addr, cache_type = "radix";
+  int64_t num_pages = 4096, max_running_req = 256, page_size = 1, max_seq_len = 0, max_prefill_length = 8192;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -41,12 +41,19 @@ Args parse_args(int argc, char** argv) {
     else if (flag == "--max-running-req") a.max_running_req = std::stoll(next());
     else if (flag == "--page-size") a.page_size = std::stoll(next());
     else if (flag == "--max-seq-len") a.max_seq_len = std::stoll(next());
+    else if (flag == "--cache-type") a.cache_type = next();
+    else if (flag == "--max-prefill-length") a.max_prefill_length = std::stoll(next());
     else { std::fprintf(stderr, "unknown flag %s\n", flag.c_str()); std::exit(2); }
   }
   if (a.model_dir.empty() || a.listen_addr.empty() || a.detok_addr.empty()) {
     std::fprintf(stderr, "usage: minisgl_scheduler --model-dir DIR --listen ADDR --detok-addr ADDR "
                           "[--attn-backend NAME] [--num-pages N] [--max-running-req N] [--page-size N] "
-                          "[--max-seq-len N] [--ready-addr ADDR]\n");
+                          "[--max-seq-len N] [--cache-type radix|naive] [--max-prefill-length N] "
+                          "[--ready-addr ADDR]\n");
+    std::exit(2);
+  }
+  if (a.cache_type != "radix" && a.cache_type != "naive") {
+    std::fprintf(stderr, "--cache-type must be 'radix' or 'naive', got '%s'\n", a.cache_type.c_str());
     std::exit(2);
   }
   return a;
@@ -100,6 +107,8 @@ int main(int argc, char** argv) {
     scfg.page_size = static_cast<int>(a.page_size);
     scfg.max_running_req = a.max_running_req;
     scfg.max_seq_len = a.max_seq_len;  // 0 lets Engine's own clamp decide; SchedConfig just needs <= that
+    scfg.cache_type = a.cache_type;
+    scfg.prefill_budget = a.max_prefill_length;
     // python Scheduler.__init__ loads its own tokenizer purely to read eos_token_id (never to
     // tokenize/detokenize text -- that's the separate tokenizer process's job). Without this, greedy
     // generation never stops early on EOS and always runs to max_tokens.
