@@ -1,19 +1,21 @@
-// python/minisgl/server/launch.py::launch_server's subprocess half (design.md §6.2). fork()+execv() (NOT bare
-// fork -- CUDA/ZMQ contexts and libtorch's internal threads are fork-unsafe, so every child must exec a clean
-// process image) the scheduler and tokenizer/detokenizer executables, wait for a ready handshake from each
-// (WITH a timeout -- Python's bare `ack_queue.get()` has none and hangs forever if a child fails to start,
-// design.md explicitly calls this out as a bug not to inherit), then monitor them for the process lifetime:
-// any child's abnormal exit triggers SIGTERM-then-SIGKILL of all the others. Does not itself run the API
-// server (that's §6.1/apps/minisgl_api_server.cpp, not yet written) -- this binary covers the backend process
-// tree only, which is independently testable via the "kill any child, verify cleanup" acceptance criterion
-// (design.md §9 Phase 5's 4th bullet).
+// python/minisgl/server/launch.py::launch_server (design.md §6.2). fork()+execv() (NOT bare fork -- CUDA/ZMQ
+// contexts and libtorch's internal threads are fork-unsafe, so every child must exec a clean process image)
+// the scheduler and tokenizer/detokenizer executables, wait for a ready handshake from each (WITH a timeout --
+// Python's bare `ack_queue.get()` has none and hangs forever if a child fails to start, design.md explicitly
+// calls this out as a bug not to inherit), monitor them for the process lifetime (any child's abnormal exit
+// triggers SIGTERM-then-SIGKILL of all the others), and run the API server IN THIS PROCESS once the backend is
+// ready -- matching Python's launch_server, where the SAME process that spawns the worker subprocesses also
+// runs uvicorn (design.md §6.2's diagram: "launcher ─自己→ api_server"). drogon::app().run() blocks the main
+// thread, so child monitoring runs on its own std::thread; a child's abnormal exit calls drogon::app().quit()
+// to unwind run() cleanly instead of the monitor thread calling _Exit itself.
 //
 // Linux-only (prctl(PR_SET_PDEATHSIG) has no portable equivalent) -- matches where this actually runs; the
 // project's Mac-buildable L0 subset (design.md §5.4) never includes apps/.
 //
 // usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] [--num-pages N]
-//                           [--max-running-req N] [--ready-timeout-ms N]
-// Prints "BACKEND_READY" to stdout once every child is up, then blocks until a child dies or SIGINT/SIGTERM.
+//                           [--max-running-req N] [--ready-timeout-ms N] [--host HOST] [--port N]
+//                           [--io-threads N]
+#include <drogon/drogon.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -25,18 +27,22 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
+#include "minisgl/http/server.h"
 #include "minisgl/ipc/queue.h"
 
 using namespace minisgl;
 
 namespace {
 struct Args {
-  std::string model_dir, attn_backend = "fa";
+  std::string model_dir, attn_backend = "fa", host = "127.0.0.1";
   int64_t num_tokenizer = 0;  // 0 => share_tokenizer: the single worker acts as both tokenizer and detokenizer
   int64_t num_pages = 4096, max_running_req = 256;
   int64_t ready_timeout_ms = 30000;
+  uint16_t port = 1919;
+  size_t io_threads = 4;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -53,11 +59,15 @@ Args parse_args(int argc, char** argv) {
     else if (flag == "--num-pages") a.num_pages = std::stoll(next());
     else if (flag == "--max-running-req") a.max_running_req = std::stoll(next());
     else if (flag == "--ready-timeout-ms") a.ready_timeout_ms = std::stoll(next());
+    else if (flag == "--host") a.host = next();
+    else if (flag == "--port") a.port = static_cast<uint16_t>(std::stoi(next()));
+    else if (flag == "--io-threads") a.io_threads = static_cast<size_t>(std::stoul(next()));
     else { std::fprintf(stderr, "unknown flag %s\n", flag.c_str()); std::exit(2); }
   }
   if (a.model_dir.empty()) {
     std::fprintf(stderr, "usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] "
-                          "[--num-pages N] [--max-running-req N] [--ready-timeout-ms N]\n");
+                          "[--num-pages N] [--max-running-req N] [--ready-timeout-ms N] [--host HOST] "
+                          "[--port N] [--io-threads N]\n");
     std::exit(2);
   }
   return a;
@@ -196,28 +206,44 @@ int main(int argc, char** argv) {
   std::printf("BACKEND_READY\n");
   std::fflush(stdout);
 
-  // Monitor: waitpid(-1)-style loop over our specific children (unlike the original's catch-all forever
-  // scheduler process, here we poll because we also need to notice our OWN g_stop flag promptly).
-  while (!g_stop.load()) {
-    int status = 0;
-    const pid_t dead = waitpid(-1, &status, WNOHANG);
-    if (dead > 0) {
-      for (auto it = children.begin(); it != children.end(); ++it) {
-        if (it->pid == dead) {
-          std::fprintf(stderr, "launcher: child '%s' (pid %d) exited unexpectedly (status %d); "
-                                "terminating the rest\n", it->role.c_str(), dead, status);
-          children.erase(it);
-          break;
-        }
-      }
-      terminate_all(children);
-      cleanup_sockets(dir);
-      return 1;
-    }
-    usleep(50000);
-  }
+  // api_server runs IN THIS PROCESS (design.md §6.2: "launcher ─自己→ api_server"), registered before
+  // app().run() per drogon's own convention. Backend process monitoring moves to its own thread since
+  // app().run() blocks the calling thread until app().quit() (or a fatal drogon-internal error) returns it.
+  http::ApiServer api({a.model_dir, frontend_addr, detok_addr});
+  api.register_routes();
+  drogon::app().setThreadNum(a.io_threads).addListener(a.host, a.port);
 
-  std::fprintf(stderr, "launcher: shutting down gracefully\n");
+  std::atomic<bool> monitor_should_run{true};
+  std::thread monitor([&] {
+    // waitpid(-1)-style loop over our specific children (unlike Python's catch-all forever scheduler
+    // process, here we poll because we also need to notice our OWN g_stop flag / monitor_should_run).
+    while (monitor_should_run.load() && !g_stop.load()) {
+      int status = 0;
+      const pid_t dead = waitpid(-1, &status, WNOHANG);
+      if (dead > 0) {
+        for (auto it = children.begin(); it != children.end(); ++it) {
+          if (it->pid == dead) {
+            std::fprintf(stderr, "launcher: child '%s' (pid %d) exited unexpectedly (status %d); "
+                                  "shutting everything down\n", it->role.c_str(), dead, status);
+            children.erase(it);
+            break;
+          }
+        }
+        drogon::app().quit();  // unwind app().run() on the main thread; cleanup happens after it returns
+        return;
+      }
+      usleep(50000);
+    }
+    if (g_stop.load()) drogon::app().quit();  // SIGINT/SIGTERM: unwind run() for a graceful shutdown path too
+  });
+
+  std::fprintf(stderr, "api_server listening on %s:%u (%zu IO threads)\n", a.host.c_str(), a.port, a.io_threads);
+  drogon::app().run();  // blocks until app().quit(), from either the monitor thread or drogon itself
+
+  monitor_should_run.store(false);
+  if (monitor.joinable()) monitor.join();
+
+  std::fprintf(stderr, "launcher: shutting down\n");
   terminate_all(children);
   cleanup_sockets(dir);
   return 0;
