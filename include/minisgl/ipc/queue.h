@@ -43,6 +43,10 @@ class Socket {
   // True if a message is ready right now (poll with 0 timeout), like Python's `empty()` negated.
   bool ready();
   const std::string& addr() const { return addr_; }
+  // Raw libzmq handle, for multi-socket zmq_poll (e.g. api_server's ZMQ thread polling both the frontend PULL
+  // socket and an inproc:// wakeup PAIR together -- design.md §6.1). Do not call send/recv on this directly;
+  // go through send_raw/recv_raw so linger/error-wrapping stays consistent.
+  void* handle() { return sock_.handle(); }
 
  private:
   zmq::socket_t sock_;

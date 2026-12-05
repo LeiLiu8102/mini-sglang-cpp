@@ -14,6 +14,7 @@
 #include "minisgl/kernels/fi_ops.h"
 #include "minisgl/kernels/sgl_ops.h"
 #include "minisgl/scheduler/scheduler.h"
+#include "minisgl/tokenizer/eos.h"
 
 using namespace minisgl;
 
@@ -99,6 +100,10 @@ int main(int argc, char** argv) {
     scfg.page_size = static_cast<int>(a.page_size);
     scfg.max_running_req = a.max_running_req;
     scfg.max_seq_len = a.max_seq_len;  // 0 lets Engine's own clamp decide; SchedConfig just needs <= that
+    // python Scheduler.__init__ loads its own tokenizer purely to read eos_token_id (never to
+    // tokenize/detokenize text -- that's the separate tokenizer process's job). Without this, greedy
+    // generation never stops early on EOS and always runs to max_tokens.
+    scfg.eos_token_id = static_cast<int>(resolve_eos_token_id(a.model_dir));
     return scfg;
   }());
 

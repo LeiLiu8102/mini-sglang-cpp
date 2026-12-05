@@ -8,9 +8,15 @@ target_link_libraries(app_tokenizer PRIVATE minisgl_tokenizer minisgl_ipc)
 set_target_properties(app_tokenizer PROPERTIES OUTPUT_NAME minisgl_tokenizer)
 minisgl_target_defaults(app_tokenizer)
 
+# app_api_server is also L0: the HTTP<->ZMQ bridge (src/http/) has no model/engine dependency.
+add_executable(app_api_server minisgl_api_server.cpp)
+target_link_libraries(app_api_server PRIVATE minisgl_http)
+set_target_properties(app_api_server PROPERTIES OUTPUT_NAME minisgl_api_server)
+minisgl_target_defaults(app_api_server)
+
 if(MINISGL_BUILD_GPU)
   add_executable(app_scheduler minisgl_scheduler.cpp)
-  target_link_libraries(app_scheduler PRIVATE minisgl_scheduler minisgl_engine minisgl_ipc
+  target_link_libraries(app_scheduler PRIVATE minisgl_scheduler minisgl_engine minisgl_ipc minisgl_tokenizer
                          minisgl_model_regs minisgl_attn_regs)
   set_target_properties(app_scheduler PROPERTIES OUTPUT_NAME minisgl_scheduler)
   minisgl_target_defaults(app_scheduler)
