@@ -21,6 +21,7 @@ if(MINISGL_BUILD_GPU)
 endif()
 
 add_subdirectory(src)
+add_subdirectory(apps)
 if(MINISGL_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)

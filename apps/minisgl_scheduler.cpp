@@ -1,0 +1,135 @@
+// python/minisgl/scheduler/scheduler.py::Scheduler.normal_loop + run_forever's IPC half (design.md §9 Phase 5:
+// single rank, normal_loop only -- overlap_loop/TP are later phases). Thin wrapper around Scheduler::step():
+// receive-and-drain BackendMsg, dispatch, step, send Detokenize replies as DetokenizeMsg.
+//
+// usage: minisgl_scheduler --model-dir DIR --attn-backend NAME --listen ADDR --detok-addr ADDR
+//                            [--num-pages N] [--max-running-req N] [--page-size N] [--max-seq-len N]
+//                            [--ready-addr ADDR]
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+
+#include "minisgl/common/log.h"
+#include "minisgl/ipc/queue.h"
+#include "minisgl/kernels/fi_ops.h"
+#include "minisgl/kernels/sgl_ops.h"
+#include "minisgl/scheduler/scheduler.h"
+
+using namespace minisgl;
+
+namespace {
+struct Args {
+  std::string model_dir, attn_backend = "fa", listen_addr, detok_addr, ready_addr;
+  int64_t num_pages = 4096, max_running_req = 256, page_size = 1, max_seq_len = 0;
+};
+
+Args parse_args(int argc, char** argv) {
+  Args a;
+  for (int i = 1; i < argc; ++i) {
+    std::string flag = argv[i];
+    auto next = [&]() -> std::string {
+      if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", flag.c_str()); std::exit(2); }
+      return argv[++i];
+    };
+    if (flag == "--model-dir") a.model_dir = next();
+    else if (flag == "--attn-backend") a.attn_backend = next();
+    else if (flag == "--listen") a.listen_addr = next();
+    else if (flag == "--detok-addr") a.detok_addr = next();
+    else if (flag == "--ready-addr") a.ready_addr = next();
+    else if (flag == "--num-pages") a.num_pages = std::stoll(next());
+    else if (flag == "--max-running-req") a.max_running_req = std::stoll(next());
+    else if (flag == "--page-size") a.page_size = std::stoll(next());
+    else if (flag == "--max-seq-len") a.max_seq_len = std::stoll(next());
+    else { std::fprintf(stderr, "unknown flag %s\n", flag.c_str()); std::exit(2); }
+  }
+  if (a.model_dir.empty() || a.listen_addr.empty() || a.detok_addr.empty()) {
+    std::fprintf(stderr, "usage: minisgl_scheduler --model-dir DIR --listen ADDR --detok-addr ADDR "
+                          "[--attn-backend NAME] [--num-pages N] [--max-running-req N] [--page-size N] "
+                          "[--max-seq-len N] [--ready-addr ADDR]\n");
+    std::exit(2);
+  }
+  return a;
+}
+
+// python Scheduler._process_one_msg: UserMsg/AbortBackendMsg touch scheduling state; ExitMsg/BatchBackendMsg
+// are purely this loop's concern (break / recurse), not Scheduler's.
+bool process_one_msg(Scheduler& sched, const BackendMsg& msg) {
+  if (const auto* batch = std::get_if<BatchBackendMsg>(&msg)) {
+    for (const auto& m : batch->data) {
+      if (!process_one_msg(sched, m)) return false;
+    }
+    return true;
+  }
+  if (std::get_if<ExitMsg>(&msg)) return false;
+  if (const auto* u = std::get_if<UserMsg>(&msg)) {
+    sched.on_user_msg(u->uid, std::vector<TokenId>(u->input_ids.begin(), u->input_ids.end()), u->sampling_params);
+    return true;
+  }
+  const auto& a = std::get<AbortBackendMsg>(msg);
+  sched.on_abort(a.uid);
+  return true;
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  log::set_tag("scheduler");
+  log::set_rank(0);
+  Args a = parse_args(argc, argv);
+
+  const char* site = std::getenv("MINISGL_SITE_PACKAGES");
+  if (!site) {
+    std::fprintf(stderr, "MINISGL_SITE_PACKAGES must point at the python site-packages holding sgl_kernel and flashinfer\n");
+    return 2;
+  }
+  kernels::init({std::string(site) + "/sgl_kernel", std::string(site) + "/flashinfer_jit_cache/providers/sm80/jit_cache"});
+  // head_dim=64 covers every golden config's "fi" needs; see fi_ops.h. Harmless to initialize even when
+  // --attn-backend is "fa": fi::init() is idempotent and unused kernels are simply never called.
+  kernels::fi::init({std::string(site) + "/flashinfer_jit_cache/providers/sm80/jit_cache", /*head_dim=*/64});
+
+  EngineConfig ecfg;
+  ecfg.model_dir = a.model_dir;
+  ecfg.attn_backend_name = a.attn_backend;
+  ecfg.max_running_req = a.max_running_req;
+  ecfg.page_size = a.page_size;
+  ecfg.num_pages = a.num_pages;
+
+  Scheduler sched(ecfg, [&] {
+    SchedConfig scfg;
+    scfg.num_pages = a.num_pages;
+    scfg.page_size = static_cast<int>(a.page_size);
+    scfg.max_running_req = a.max_running_req;
+    scfg.max_seq_len = a.max_seq_len;  // 0 lets Engine's own clamp decide; SchedConfig just needs <= that
+    return scfg;
+  }());
+
+  ipc::PullQueue<BackendMsg> recv(a.listen_addr, ipc::Bind::Create);
+  ipc::PushQueue<TokenizerMsg> send_detok(a.detok_addr, ipc::Bind::Connect);
+
+  if (!a.ready_addr.empty()) {
+    ipc::Socket ready(zmq::socket_type::push, a.ready_addr, ipc::Bind::Connect);
+    ready.send_raw("scheduler ready");
+  }
+  MINISGL_INFO_RANK0("scheduler ready, listening on ", a.listen_addr);
+
+  bool running = true;
+  while (running) {
+    const bool blocking = !sched.runnable();
+    std::vector<BackendMsg> pending;
+    if (blocking) pending.push_back(recv.get());
+    while (!recv.empty()) pending.push_back(recv.get());
+    for (const auto& m : pending) {
+      if (!process_one_msg(sched, m)) { running = false; break; }
+    }
+    if (!running) break;
+
+    std::vector<Detokenize> replies = sched.step();
+    if (replies.empty()) continue;
+
+    std::vector<TokenizerMsg> items;
+    for (const auto& r : replies) items.push_back(DetokenizeMsg{r.uid, r.next_token, r.finished});
+    if (items.size() == 1) send_detok.put(items[0]);
+    else send_detok.put(BatchTokenizerMsg{std::move(items)});
+  }
+  MINISGL_INFO_RANK0("scheduler exiting gracefully");
+  return 0;
+}

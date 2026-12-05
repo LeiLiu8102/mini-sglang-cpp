@@ -8,10 +8,18 @@ at::Tensor to_device_i32(const std::vector<int32_t>& v, at::Device device) {
   std::copy(v.begin(), v.end(), host.data_ptr<int32_t>());
   return host.to(device, /*non_blocking=*/true);
 }
+// SchedConfig::max_seq_len must agree with what Engine actually allocated (Engine::max_seq_len(), itself
+// min(model's rope max_position, pool capacity) -- see engine.cpp) or SchedulerCore's own admission check
+// (core.cpp's "max_seq_len exceeds the KV pool capacity" MINISGL_CHECK) fires spuriously. 0 means "use
+// Engine's value" (the common case, mirrors Python EngineConfig.max_seq_len_override=None).
+SchedConfig resolve_max_seq_len(SchedConfig cfg, const Engine& engine) {
+  if (cfg.max_seq_len == 0) cfg.max_seq_len = engine.max_seq_len();
+  return cfg;
+}
 }  // namespace
 
 Scheduler::Scheduler(EngineConfig engine_cfg, SchedConfig sched_cfg)
-    : engine_cfg_(engine_cfg), engine_(engine_cfg_), core_(sched_cfg) {}
+    : engine_cfg_(engine_cfg), engine_(engine_cfg_), core_(resolve_max_seq_len(sched_cfg, engine_)) {}
 
 // python _prepare_batch's GPU-side half: SchedulerCore::schedule_next_batch already updated the CPU PageTable
 // (CacheManager::allocate_paged -- new rows for any request that grew past its last allocated page); this
