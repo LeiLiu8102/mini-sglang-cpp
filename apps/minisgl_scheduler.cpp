@@ -1,11 +1,11 @@
-// python/minisgl/scheduler/scheduler.py::Scheduler.normal_loop + run_forever's IPC half (design.md §9 Phase 5:
-// single rank, normal_loop only -- overlap_loop/TP are later phases). Thin wrapper around Scheduler::step():
-// receive-and-drain BackendMsg, dispatch, step, send Detokenize replies as DetokenizeMsg.
+// python/minisgl/scheduler/scheduler.py::Scheduler.{normal_loop,overlap_loop} + run_forever's IPC half
+// (design.md §9 Phase 5/7). Thin wrapper around Scheduler::step()/overlap_step(): receive-and-drain
+// BackendMsg, dispatch, step, send Detokenize replies as DetokenizeMsg.
 //
 // usage: minisgl_scheduler --model-dir DIR --attn-backend NAME --listen ADDR --detok-addr ADDR
 //                            [--num-pages N] [--max-running-req N] [--page-size N] [--max-seq-len N]
 //                            [--cache-type radix|naive] [--max-prefill-length N] [--cuda-graph-bs N,N,...]
-//                            [--ready-addr ADDR]
+//                            [--overlap] [--ready-addr ADDR]
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -36,6 +36,7 @@ struct Args {
   std::string model_dir, attn_backend = "fa", listen_addr, detok_addr, ready_addr, cache_type = "radix";
   int64_t num_pages = 4096, max_running_req = 256, page_size = 1, max_seq_len = 0, max_prefill_length = 8192;
   std::vector<int64_t> cuda_graph_bs;  // empty = disabled (design.md Phase 7)
+  bool overlap = false;  // design.md Phase 7's overlap_loop; off by default, same as python's non-default env
 };
 
 Args parse_args(int argc, char** argv) {
@@ -58,13 +59,14 @@ Args parse_args(int argc, char** argv) {
     else if (flag == "--cache-type") a.cache_type = next();
     else if (flag == "--max-prefill-length") a.max_prefill_length = std::stoll(next());
     else if (flag == "--cuda-graph-bs") a.cuda_graph_bs = parse_int_list(next());
+    else if (flag == "--overlap") a.overlap = true;
     else { std::fprintf(stderr, "unknown flag %s\n", flag.c_str()); std::exit(2); }
   }
   if (a.model_dir.empty() || a.listen_addr.empty() || a.detok_addr.empty()) {
     std::fprintf(stderr, "usage: minisgl_scheduler --model-dir DIR --listen ADDR --detok-addr ADDR "
                           "[--attn-backend NAME] [--num-pages N] [--max-running-req N] [--page-size N] "
                           "[--max-seq-len N] [--cache-type radix|naive] [--max-prefill-length N] "
-                          "[--cuda-graph-bs N,N,...] [--ready-addr ADDR]\n");
+                          "[--cuda-graph-bs N,N,...] [--overlap] [--ready-addr ADDR]\n");
     std::exit(2);
   }
   if (a.cache_type != "radix" && a.cache_type != "naive") {
@@ -130,7 +132,8 @@ int main(int argc, char** argv) {
     // generation never stops early on EOS and always runs to max_tokens.
     scfg.eos_token_id = static_cast<int>(resolve_eos_token_id(a.model_dir));
     return scfg;
-  }());
+  }(),
+                   a.overlap);
 
   ipc::PullQueue<BackendMsg> recv(a.listen_addr, ipc::Bind::Create);
   ipc::PushQueue<TokenizerMsg> send_detok(a.detok_addr, ipc::Bind::Connect);
@@ -143,7 +146,7 @@ int main(int argc, char** argv) {
 
   bool running = true;
   while (running) {
-    const bool blocking = !sched.runnable();
+    const bool blocking = a.overlap ? !sched.overlap_runnable() : !sched.runnable();
     std::vector<BackendMsg> pending;
     if (blocking) pending.push_back(recv.get());
     while (!recv.empty()) pending.push_back(recv.get());
@@ -152,7 +155,7 @@ int main(int argc, char** argv) {
     }
     if (!running) break;
 
-    std::vector<Detokenize> replies = sched.step();
+    std::vector<Detokenize> replies = a.overlap ? sched.overlap_step() : sched.step();
     if (replies.empty()) continue;
 
     std::vector<TokenizerMsg> items;

@@ -14,8 +14,8 @@
 //
 // usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] [--num-pages N]
 //                           [--max-running-req N] [--page-size N] [--cache-type radix|naive]
-//                           [--max-prefill-length N] [--cuda-graph-bs N,N,...] [--ready-timeout-ms N]
-//                           [--host HOST] [--port N] [--io-threads N]
+//                           [--max-prefill-length N] [--cuda-graph-bs N,N,...] [--overlap]
+//                           [--ready-timeout-ms N] [--host HOST] [--port N] [--io-threads N]
 #include <drogon/drogon.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -46,6 +46,7 @@ struct Args {
   int64_t ready_timeout_ms = 30000;
   uint16_t port = 1919;
   size_t io_threads = 4;
+  bool overlap = false;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -65,6 +66,7 @@ Args parse_args(int argc, char** argv) {
     else if (flag == "--cache-type") a.cache_type = next();
     else if (flag == "--max-prefill-length") a.max_prefill_length = std::stoll(next());
     else if (flag == "--cuda-graph-bs") cuda_graph_bs_raw = next();
+    else if (flag == "--overlap") a.overlap = true;
     else if (flag == "--ready-timeout-ms") a.ready_timeout_ms = std::stoll(next());
     else if (flag == "--host") a.host = next();
     else if (flag == "--port") a.port = static_cast<uint16_t>(std::stoi(next()));
@@ -74,7 +76,7 @@ Args parse_args(int argc, char** argv) {
   if (a.model_dir.empty()) {
     std::fprintf(stderr, "usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] "
                           "[--num-pages N] [--max-running-req N] [--page-size N] [--cache-type radix|naive] "
-                          "[--max-prefill-length N] [--cuda-graph-bs N,N,...] [--ready-timeout-ms N] "
+                          "[--max-prefill-length N] [--cuda-graph-bs N,N,...] [--overlap] [--ready-timeout-ms N] "
                           "[--host HOST] [--port N] [--io-threads N]\n");
     std::exit(2);
   }
@@ -178,6 +180,7 @@ int main(int argc, char** argv) {
       std::to_string(a.page_size), "--cache-type", a.cache_type, "--max-prefill-length",
       std::to_string(a.max_prefill_length), "--ready-addr", ready_addr};
   if (!cuda_graph_bs_raw.empty()) { scheduler_args.push_back("--cuda-graph-bs"); scheduler_args.push_back(cuda_graph_bs_raw); }
+  if (a.overlap) scheduler_args.push_back("--overlap");
 
   std::vector<Child> children;
   children.push_back({spawn(scheduler_exe, scheduler_args), "scheduler"});

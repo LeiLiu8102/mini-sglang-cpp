@@ -5,6 +5,7 @@
 // everything a forward pass touches: the model, KV pool, attention backend, page table, (greedy-only) sampler,
 // and (Phase 7) the CUDA graph runner + the dedicated stream every forward pass runs on.
 #include <ATen/ATen.h>
+#include <ATen/cuda/CUDAEvent.h>
 #include <c10/cuda/CUDAStream.h>
 
 #include <cstdint>
@@ -69,8 +70,43 @@ class Engine {
   // already called pad_batch(batch) and built positions/input_ids/out_loc from padded_reqs), writes the
   // per-request last-token logits' argmax into req order, and returns the sampled token ids as a HOST (CPU)
   // int32 tensor, same order as batch.reqs (NOT padded_reqs). Every request in `batch` must have
-  // SamplingParams::is_greedy() (see sample.h) -- there is no other sampling path yet.
+  // SamplingParams::is_greedy() (see sample.h) -- there is no other sampling path yet. Synchronous: blocks
+  // until the CPU copy is ready. Used by the non-overlap (normal_loop) path only.
   at::Tensor forward_and_sample(ForwardBatch& batch);
+
+  // --- Overlap scheduling only (design.md §6.3's overlap_loop / §4.4's dual-stream plan) ---
+  //
+  // forward_async launches the SAME work forward_and_sample does, on `compute_stream_`, and returns as soon
+  // as the kernels are enqueued -- it does NOT block waiting for them to finish. `next_tokens_gpu` is the
+  // sampler's device output; `next_tokens_cpu` is a pinned-memory buffer an async (non_blocking) D2H copy is
+  // queued into right after sampling; `copy_done` is a CUDAEvent recorded (on compute_stream_) once that
+  // copy is enqueued. The caller must NOT read next_tokens_cpu's contents until copy_done.synchronize()
+  // (python's ForwardOutput + `copy_done.synchronize()` in _process_last_data) -- doing so earlier is a race
+  // with whatever value the H2D copy hasn't finished writing yet.
+  //
+  // Unlike forward_and_sample, this does NOT write the sampled token back into `batch`'s own Req objects (no
+  // CPU-side req->append_host call happens here -- the caller does that after copy_done synchronizes, same
+  // as forward_and_sample's caller does today). It DOES scatter next_tokens_gpu into the GPU-resident
+  // token_pool_gpu() at `batch`'s table rows, so the NEXT iteration's gather (building the next decode
+  // step's input_ids) can read the just-sampled continuation token without any CPU round-trip -- this is the
+  // entire reason overlap scheduling exists: eliminate the sync point normal_loop's HOST next_tokens_cpu
+  // forces every single step.
+  struct AsyncForwardResult {
+    at::Tensor next_tokens_gpu;  // [bs] int32, device (compute_stream_)
+    at::Tensor next_tokens_cpu;  // [bs] int32, pinned CPU -- NOT valid to read until copy_done is observed
+    at::cuda::CUDAEvent copy_done;
+  };
+  AsyncForwardResult forward_async(ForwardBatch& batch);
+
+  // GPU-resident mirror of the scheduler's CPU-side token_pool (sched_core's TableManager::token_pool()):
+  // [max_running_req+1, max_seq_len] int32, device. Overlap scheduling's whole point is to read the next
+  // decode step's input_ids from THIS (never from the CPU) so consecutive steps need no host round-trip;
+  // forward_async scatters into it, callers gather from it when building the next ForwardBatch.
+  at::Tensor& token_pool_gpu() { return token_pool_gpu_; }
+
+  // The stream every forward pass (sync or async) actually runs its kernels on. Exposed so the scheduler can
+  // build its OWN "meta" stream and `wait_stream`/`record_event` against this one (design.md §4.4/§6.3).
+  at::cuda::CUDAStream compute_stream() const { return stream_; }
 
   // Destroys the CUDA graphs. Idempotent; safe to call before ~Engine (design.md §4.4: CUDA Graph must be
   // destroyed before any NCCL communicator -- not applicable yet since Phase 8 hasn't landed, but the hook
@@ -83,6 +119,7 @@ class Engine {
   int64_t max_seq_len_;
   at::cuda::CUDAStream stream_;
   at::Tensor page_table_tokens_;
+  at::Tensor token_pool_gpu_;  // [max_running_req+1, max_seq_len] int32, device; overlap scheduling only
   std::unique_ptr<KVCachePool> kv_;
   std::unique_ptr<AttnBackend> attn_;
   std::unique_ptr<LLMModel> model_;

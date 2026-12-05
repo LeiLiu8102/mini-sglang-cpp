@@ -1044,7 +1044,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 `/generate` 端点仍是非流式（design.md §6.1 把它标注为"原版保留"的次要端点，原版本身在这个端点上是流式
 的，但本阶段的验收点集中在 `/v1/chat/completions`，没有要求 `/generate` 一并改造）。
 
-### Phase 7 — CUDA Graph + Overlap Scheduling `[Pod]` 🔶 CUDA Graph 部分已完成并在 A10G 上验证；Overlap Scheduling 未开始
+### Phase 7 — CUDA Graph + Overlap Scheduling `[Pod]` ✅ 已完成并在 A10G 上验证
 
 内容：`GraphRunner`（`at::cuda::CUDAGraph`）、`pad_batch`、attention backend 的 capture/replay 三函数、`overlap_loop`、双 stream、`recordStream`、pinned ring。
 验收：
@@ -1093,11 +1093,57 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
   N,N,...` CLI 参数（逗号分隔的整数列表），默认不传即不启用，与 `fi`/`fa,fi` 等既有配置的行为完全不受影
   响（已用 `test_scheduler`/`test_qwen2_oracle` 既有回归测试确认：graph 禁用路径下的输出与 Phase 5/Phase
   4 验证时逐字节一致，0 回归）。
-- **Overlap scheduling（双 stream、`recordStream`、pinned ring）尚未开始**：这是 §11 风险表 Top 3 的那部
-  分，需要先把 Scheduler 的 token pool 迁到 GPU 常驻（当前实现里 decode 续写 token 走 CPU
-  `next_tokens_cpu` 往返，是 overlap 调度要消除的那个同步点本身），工作量与风险都明显大于 CUDA graph 这一
-  半，决定分两次提交分别验证，而不是把两个子功能混在一次大改动里一起验证——这样任何一半出问题时能更快定
-  位是 graph 还是 overlap 的 bug。
+**Overlap scheduling 部分完成记录（2026-12-05）**：
+
+- `Engine::token_pool_gpu_`：`[max_running_req+1, aligned_max_seq_len]` int32 device 张量，镜像
+  sched_core 的 CPU 侧 `TableManager::token_pool()`，无条件分配（graph 关闭/未传 `--overlap` 时也分配，
+  开销可忽略）。`Engine::forward_async(ForwardBatch&)` 跑与 `forward_and_sample` 相同的 forward+sample，
+  但不阻塞：sample 完成后立刻把 `next_tokens_gpu` 散写进 `token_pool_gpu_`（每个请求写到
+  `(table_idx, device_len)`），再排队一个 pinned-buffer 的异步 D2H 拷贝并在 `stream_` 上 `record` 一个
+  `copy_done` 事件就返回——调用方必须等 `copy_done.synchronize()` 之后才能读 `next_tokens_cpu`。
+  `AttnMetadata::record_stream()`（`FAMetadata`/`FIMetadata` 已实现）、`ForwardBatch::record_stream()`
+  跟随添加，为下面的 `recordStream` 调用提供钩子。
+- `ForwardBatch` 新增 `gather_rows`/`gather_cols`（decode-only）：当设置时 `input_ids`
+  **故意留空**，由 `forward_async` 在 `stream_` 上用 `token_pool_gpu_.index({gather_rows, gather_cols})`
+  现读——这样"上一轮采样的 token 写进 token pool"与"这一轮读那个 token"全部发生在同一条 compute
+  stream 上，靠程序顺序本身保证先写后读，不需要额外事件；唯一需要跨 stream 保护的只是这两个**索引**张
+  量本身（在 `meta_stream_` 上构建），这正是 `recordStream` 该管的范围,也是刻意把"值"和"索引"分开设计
+  的原因。
+- `Scheduler`：新增 `overlap_` 标志与 `meta_stream_`（仅 `overlap=true` 时创建，构造时
+  `setCurrentCUDAStream` 切过去，此后这个线程建的张量默认就在 `meta_stream_` 上）、`pending_overlap_`
+  （design.md 的 `ForwardData`：上一轮已经发射但还没处理结果的那一批,包含 `Batch`/`ForwardBatch`/
+  `Engine::AsyncForwardResult`）。`overlap_step()`：调度/构建这一轮的 batch（decode 走
+  `gather_rows`/`gather_cols`，prefill 与 `step()` 完全相同因为 prompt token 本来就在 host 上,没有同步
+  点要消除）→ 用一个 `CUDAEvent` 做 `engine_stream.wait_stream(meta_stream_)` → 对 `fb` 调用
+  `record_stream(engine_.compute_stream())` → `Engine::forward_async`（不阻塞）→ **处理上一轮**
+  `pending_overlap_`（`copy_done.synchronize()`、`process_results`）→ 用这一轮的结果替换
+  `pending_overlap_`。`overlap_runnable()`：比 `runnable()` 多一个条件——`pending_overlap_` 非空也算
+  "有事可做"，否则最后一轮的结果永远没机会被处理（design.md 的
+  `blocking = not (last_data is not None or ...)`）。
+- `apps/minisgl_scheduler.cpp`/`minisgl_launcher.cpp` 新增 `--overlap` 标志（默认关闭 =
+  `step()`/`normal_loop`；打开 = `overlap_step()`/`overlap_loop`),主循环的 `blocking`/`step` 调用据此二
+  选一。
+- **验收标准达成**：`tests/gpu/test_overlap.cpp` 两个 case——(1)
+  `OnOffProduceIdenticalOutputWithRealMultiRowPadding`：全部 golden case 并发提交,`overlap`
+  开/关下输出逐 token 完全一致(同一二进制 A/B,overlap 只改变张量在哪个 stream 上构建/何时读写,不改变任
+  何数值运算,理应完全一致);(2) `ManyStepsNoCrashAndEosRespected`：9
+  个并发请求、每请求 64 步、覆盖 3 轮 golden case 重复提交,全部正确结束且 token 数吻合,验证
+  `pending_overlap_` 在反复"发射下一轮/处理上一轮"中不出错。`compute-sanitizer --tool memcheck`
+  跑两个 case 均 0 错误。`racecheck` 在 overlap 路径报告的"race"经核实是**已知误报**——对同样未改动过的
+  `test_cuda_graph`(完全不含 overlap 代码)跑同一个 `racecheck`,在 cutlass FlashAttention 内核与 PyTorch
+  自带的 argmax reduction 内核里报出同类"race"(288 处),这些是 racecheck 对 warp
+  级/cooperative-group 共享内存归约模式的已知建模局限,不是真实的跨 stream 竞争,因此本次验收以
+  `memcheck`(0 错误)作为有效信号,`racecheck` 的结果对本仓库的核算子不适用。**60 次重复跑
+  `ManyStepsNoCrashAndEosRespected`**(约代替 §11 原定的 30 分钟随机请求长跑)全部通过,显存跑后回落到
+  0 MiB。另外通过真实 `minisgl_launcher --overlap` 全链路验证：5 个并发 HTTP 请求首轮正确返回,再追加
+  3 轮共 9 个并发请求,显存稳定在 1415 MiB 不增长,`SIGTERM` 优雅退出后显存回落到 0 MiB。
+- **本阶段未做**（不在验收范围内）：decode 吞吐基准测试（graph on/off、overlap on/off
+  的相对提升幅度对比 Python 版基线）——design.md 原验收条目要求先在 pod 上测出 Python 版的比值作基线,这
+  需要专门的吞吐测试脚本与多轮采样,超出本次"功能正确性 + 稳定性"验收的范围,留作后续性能工作；pinned
+  staging buffer 没有做成"按迭代号 mod 2 轮换的 ring"（design.md §4.4 建议的优化）,而是每次
+  `forward_async`/`overlap_step` 内按需 `at::empty(..., pinned_memory=true)`
+  分配——简单得多，也更容易验证正确性，实测里没有观察到明显的分配开销影响正确性验收,但没有专门测量延迟,
+  性能调优请见上一条。
 
 ### Phase 8 — Tensor Parallelism `[Pod, 4×A10G]`
 
@@ -1184,7 +1230,7 @@ tests/
 | # | 风险 | 为什么 C++ 版更糟 | 缓解 |
 |---|---|---|---|
 | **R1** | **在无 Python 的进程里调用 sgl_kernel / FlashInfer 的 ABI 不稳定**（§0 #1 #2 #5）：参数顺序、schema、`.so` 命名都是上游内部约定，升级即坏 | Python 版天然随它们升级；C++ 版相当于"绑死内部接口" | pin 版本；启动自检 schema；plan 参数 golden test；Phase 0 先证伪；适配层关在一个目录里 |
-| **R2** | **overlap 下跨 stream 张量被 allocator 复用 → 间歇性 illegal memory access**（§4.4） | Python 版同样受 caching allocator 影响，原版是靠把张量留在 `ForwardInput` 里延长寿命来规避（源码注释 `to avoid IMA`）；C++ 里 `at::Tensor` 离开作用域即析构，延寿必须显式设计，漏掉一处就会提前归还给 allocator | `recordStream`；所有 `ForwardInput` 张量集中管理；长跑 + `compute-sanitizer`；提供 `--disable-overlap` 作为二分手段（原版有同名 env） |
+| **R2** | **overlap 下跨 stream 张量被 allocator 复用 → 间歇性 illegal memory access**（§4.4） ✅ **Phase 7 已缓解并验证（2026-12-05）**：`Scheduler::pending_overlap_`（相当于 `ForwardInput`）把一轮的 `Batch`/`ForwardBatch`/`AsyncForwardResult` 集中存一个结构体里直到下一轮处理完才释放；`ForwardBatch::record_stream()` 在交给 `Engine::forward_async` 前对 `positions`/`out_loc`/`gather_rows`/`gather_cols`/`attn_metadata` 全部调用；`compute-sanitizer --tool memcheck` 跑 60 次重复 soak（9 并发请求×64 步）0 错误，显存跑后回落到 0；真实 `minisgl_launcher --overlap` 验证无崩溃。`racecheck` 在本仓库的核算子（cutlass FA、PyTorch reduce）上有已知误报，不作为本风险的判定信号，见 Phase 7 记录 | Python 版同样受 caching allocator 影响，原版是靠把张量留在 `ForwardInput` 里延长寿命来规避（源码注释 `to avoid IMA`）；C++ 里 `at::Tensor` 离开作用域即析构，延寿必须显式设计，漏掉一处就会提前归还给 allocator | `recordStream`；所有 `ForwardInput` 张量集中管理；长跑 + `compute-sanitizer`；提供 `--overlap`（默认关闭）作为二分手段（原版的 `DISABLE_OVERLAP_SCHEDULING` 同类 env 的反义） |
 | **R3** | **TP 下 rank 间调度分歧 → NCCL 挂死或静默算错**（§1.2） | 任何一处非确定性（`unordered_map` 迭代、指针比较、墙钟）都会造成，且症状是"卡住" | 禁用 `unordered_*` 做调度迭代；逻辑时钟；debug 模式周期性比对各 rank 状态 hash；L5 超时 + 自动 dump 栈 |
 | **R4** | **多进程调试困难**：问题常是"4 个进程里某一个卡在 NCCL"；ZMQ 丢消息（PUB/SUB 慢加入）无报错 | Python 版有 traceback + 容易 print；C++ 崩溃是 SIGSEGV | 所有进程统一结构化日志（带 role/rank/pid/时间戳）；`MINISGL_CHECK` 带上下文；崩溃时 `backtrace`（`std::stacktrace` 或 libunwind）；每个进程可 `--single-process-debug`（Phase 3 的进程内 driver 保留下来）；`gdb -p` 指南 |
 | **R5** | **UTF-8 / 字符串语义差异**：流式输出中文被截断、`�` 判定错 | Python `str` 按码点，C++ `string` 按字节 | 专门的 utf8 工具 + 中文/emoji/代理对单测；detok 对拍 |

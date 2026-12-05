@@ -27,6 +27,12 @@ class FIMetadata final : public AttnMetadata {
   std::optional<kernels::fi::PlanInfo> plan_info;  // filled by FlashInferBackend::forward() on first use
 
   at::Tensor last_token_indices(int64_t bs) const override { return qo_indptr.slice(0, 1, 1 + bs) - 1; }
+  void record_stream(at::cuda::CUDAStream compute_stream) override {
+    qo_indptr.record_stream(compute_stream);
+    kv_indptr.record_stream(compute_stream);
+    kv_indices.record_stream(compute_stream);
+    last_page_len.record_stream(compute_stream);
+  }
 };
 
 class FlashInferBackend final : public AttnBackend {

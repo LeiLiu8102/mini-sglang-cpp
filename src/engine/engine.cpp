@@ -1,5 +1,7 @@
 #include "minisgl/engine/engine.h"
 
+#include <ATen/cuda/CUDAContext.h>
+
 #include <algorithm>
 #include <cmath>
 
@@ -10,6 +12,15 @@ namespace minisgl {
 
 namespace {
 int64_t align_up_32(int64_t n) { return (n + 31) / 32 * 32; }
+
+// `at::tensor(vector).to(device, non_blocking=true)` silently degrades to a BLOCKING copy here: non_blocking
+// only takes effect when the source is pinned, and at::tensor() never pins. Overlap scheduling's whole point
+// is to avoid introducing a new sync point, so this builds the pinned staging tensor explicitly instead.
+at::Tensor to_device_i64(const std::vector<int64_t>& v, at::Device device) {
+  auto host = at::empty({static_cast<int64_t>(v.size())}, at::TensorOptions().dtype(at::kLong).pinned_memory(true));
+  std::copy(v.begin(), v.end(), host.data_ptr<int64_t>());
+  return host.to(device, /*non_blocking=*/true);
+}
 }  // namespace
 
 Engine::Engine(const EngineConfig& cfg) : cfg_(cfg), stream_(c10::cuda::getStreamFromPool(false, cfg.device.index())) {
@@ -22,6 +33,10 @@ Engine::Engine(const EngineConfig& cfg) : cfg_(cfg), stream_(c10::cuda::getStrea
   // disabled -- sched_core/core.cpp reserves the matching +1 row in its own CPU-side page table either way).
   page_table_tokens_ = at::zeros({cfg_.max_running_req + 1, aligned_max_seq_len},
                                  at::TensorOptions().dtype(at::kInt).device(cfg_.device));
+  // GPU-resident mirror of sched_core's CPU token_pool (design.md §6.3's overlap scheduling): unused by the
+  // non-overlap path, but harmless to always allocate -- same reasoning as the +1 KV page below.
+  token_pool_gpu_ = at::zeros({cfg_.max_running_req + 1, aligned_max_seq_len},
+                              at::TensorOptions().dtype(at::kInt).device(cfg_.device));
 
   // +1 page reserved for the CUDA-graph dummy request (design.md Phase 7; harmless overhead when graphs are
   // disabled -- python's Engine.__init__ allocates this unconditionally too, "num_pages=self.num_pages + 1").
@@ -70,20 +85,67 @@ void Engine::pad_batch(ForwardBatch& batch) {
   else batch.padded_reqs = batch.reqs;
 }
 
-at::Tensor Engine::forward_and_sample(ForwardBatch& batch) {
+namespace {
+at::Tensor run_forward(ForwardBatch& batch, AttnBackend& attn, GraphRunner* graph_runner, LLMModel& model,
+                       Context& ctx, Sampler& sampler) {
   // prepare_metadata always runs, graph replay or not -- python's _prepare_batch calls it unconditionally,
-  // and prepare_for_replay below depends on reading what it built (see graph.h's replay() comment).
-  attn_->prepare_metadata(batch);
-  ctx_.batch = &batch;
+  // and prepare_for_replay depends on reading what it built (see graph.h's replay() comment).
+  attn.prepare_metadata(batch);
+  ctx.batch = &batch;
 
-  at::Tensor logits;
-  if (graph_runner_ && graph_runner_->can_use_cuda_graph(batch)) {
-    logits = graph_runner_->replay(batch);
-  } else {
-    logits = model_->forward(ctx_);
-  }
-  at::Tensor next_tokens = sampler_.sample(logits);
+  at::Tensor logits = (graph_runner && graph_runner->can_use_cuda_graph(batch)) ? graph_runner->replay(batch)
+                                                                                : model.forward(ctx);
+  return sampler.sample(logits);
+}
+}  // namespace
+
+at::Tensor Engine::forward_and_sample(ForwardBatch& batch) {
+  // normal_loop (non-overlap) runs everything on whatever stream is ambient at the call site -- Scheduler::
+  // step() never touches CUDA streams, so that is always the default stream, exactly like every tensor
+  // step() built batch.positions/out_loc/input_ids on. No stream guard here: forcing this onto stream_ (the
+  // engine's OWN dedicated stream, != default) while step()'s tensors stay on the default stream would
+  // itself CREATE a cross-stream hazard that does not exist today. Only forward_async (overlap scheduling's
+  // entry point, called from a context that explicitly manages streams, see Scheduler::overlap_step) pins
+  // itself to stream_.
+  at::Tensor next_tokens = run_forward(batch, *attn_, graph_runner_.get(), *model_, ctx_, sampler_);
   return next_tokens.to(at::kCPU);
+}
+
+Engine::AsyncForwardResult Engine::forward_async(ForwardBatch& batch) {
+  // Self-contained: always runs on stream_ regardless of what's ambient at the call site. Safe even if the
+  // caller already switched to stream_ itself (nested CUDAStreamGuard to the same stream is a no-op).
+  at::cuda::CUDAStreamGuard guard(stream_);
+
+  // Overlap scheduling's decode path (context.h's gather_rows/gather_cols): read this step's input token
+  // straight from the GPU-resident token pool, on THIS stream -- ordered, on the same stream, after the
+  // previous forward_async call's scatter write below (program order on one stream is already a dependency,
+  // no event needed). This is the entire reason token_pool_gpu_ exists: it is what lets batch.input_ids be
+  // ready without ever waiting on last round's next_tokens_cpu (the sync point overlap scheduling removes).
+  if (batch.gather_rows.defined()) batch.input_ids = token_pool_gpu_.index({batch.gather_rows, batch.gather_cols});
+
+  at::Tensor next_tokens_gpu = run_forward(batch, *attn_, graph_runner_.get(), *model_, ctx_, sampler_);
+
+  // Scatter the just-sampled tokens into the GPU-resident token pool at each request's NEXT write position
+  // (device_len, read BEFORE the caller advances it via SchedulerCore::complete_batch -- same ordering as
+  // forward_and_sample's caller uses for the CPU-side token_pool today) so the next decode step's gather can
+  // read them with zero CPU round-trip. batch.reqs (not padded_reqs) excludes dummy/padding rows by
+  // construction: nothing ever gathers from their slot anyway.
+  std::vector<int64_t> row_idx_v, col_idx_v;
+  row_idx_v.reserve(batch.reqs.size());
+  col_idx_v.reserve(batch.reqs.size());
+  for (const auto& r : batch.reqs) {
+    row_idx_v.push_back(r->table_idx);
+    col_idx_v.push_back(r->device_len);
+  }
+  token_pool_gpu_.index_put_({to_device_i64(row_idx_v, cfg_.device), to_device_i64(col_idx_v, cfg_.device)},
+                             next_tokens_gpu);
+
+  AsyncForwardResult result;
+  result.next_tokens_gpu = next_tokens_gpu;
+  result.next_tokens_cpu = at::empty_like(next_tokens_gpu, at::TensorOptions().device(at::kCPU).pinned_memory(true));
+  result.next_tokens_cpu.copy_(next_tokens_gpu, /*non_blocking=*/true);
+  result.copy_done.record(stream_);
+  return result;
 }
 
 }  // namespace minisgl

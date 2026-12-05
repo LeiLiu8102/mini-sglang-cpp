@@ -1,13 +1,16 @@
 # mini-sglang-cpp
 
-用 C++ 重新实现 [mini-sglang](../mini-sglang)（教学用 LLM 推理引擎），目的是学习系统设计与 C++ 并发/资源管理。
+A C++ reimplementation of [mini-sglang](../mini-sglang) (a teaching-oriented LLM inference engine), built to
+learn systems design and C++ concurrency/resource management.
 
-**状态：Phase 0-6 已完成并在 A10G 上验证通过**——权重加载与 Qwen2 dense 端到端对拍（Phase 3）、第二个
-attention backend `fi`/`HybridBackend`（Phase 4）、多进程骨架 tokenizer/detokenizer/scheduler/launcher +
-非流式 HTTP API（真实 `openai` Python SDK 调通，Phase 5）、radix cache 接入 + chunked prefill + page_size>1 +
-SSE 流式输出（真实 `openai` SDK 的 `stream=True` 调通，Phase 6）。进度详见 [docs/design.md](docs/design.md)
-§9、各阶段结果见 [docs/spikes.md](docs/spikes.md)。
+**Status: Phases 0-7 complete and verified on A10G** — weight loading and Qwen2 dense end-to-end parity
+(Phase 3), a second attention backend `fi`/`HybridBackend` (Phase 4), the multi-process skeleton
+tokenizer/detokenizer/scheduler/launcher + non-streaming HTTP API (verified against the real `openai` Python
+SDK, Phase 5), radix cache integration + chunked prefill + page_size>1 + SSE streaming output (verified
+against the real `openai` SDK's `stream=True`, Phase 6), CUDA Graph capture/replay and overlap scheduling
+(dual CUDA streams, `recordStream`, GPU-resident token pool; Phase 7). See [docs/design.md](docs/design.md)
+§9 for progress and [docs/spikes.md](docs/spikes.md) for per-phase results.
 
-- 设计文档：[docs/design.md](docs/design.md)
-- 阶段性验证结果：[docs/spikes.md](docs/spikes.md)
-- 原版参考：`../mini-sglang`（commit `9a91cfa`）
+- Design doc: [docs/design.md](docs/design.md)
+- Per-phase verification results: [docs/spikes.md](docs/spikes.md)
+- Original reference: `../mini-sglang` (commit `9a91cfa`)

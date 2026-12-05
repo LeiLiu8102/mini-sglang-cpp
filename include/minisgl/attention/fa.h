@@ -18,6 +18,12 @@ class FAMetadata final : public AttnMetadata {
   at::Tensor last_token_indices(int64_t bs) const override {
     return cu_seqlens_q.slice(0, 1, 1 + bs) - 1;
   }
+  void record_stream(at::cuda::CUDAStream compute_stream) override {
+    cu_seqlens_q.record_stream(compute_stream);
+    cu_seqlens_k.record_stream(compute_stream);
+    cache_seqlens.record_stream(compute_stream);
+    page_table.record_stream(compute_stream);
+  }
 };
 
 // Fixed-size device buffers a captured graph's FAMetadata is built from -- the graph bakes in these tensors'

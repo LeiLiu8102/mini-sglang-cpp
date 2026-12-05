@@ -2,6 +2,7 @@
 // python/minisgl/attention/base.h. AttnMetadata is backend-specific (owned by ForwardBatch for the duration of
 // one forward pass); AttnBackend is the open-set abstraction (fa/fi/trtllm/hybrid) registered by name.
 #include <ATen/ATen.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include <functional>
 #include <memory>
@@ -20,6 +21,13 @@ class AttnMetadata {
   // Index into the flattened [total_tokens] axis of the *last* token of each of the first `bs` requests
   // (used by ParallelLMHead to pick out next-token logits during prefill).
   virtual at::Tensor last_token_indices(int64_t bs) const = 0;
+  // Overlap scheduling only (design.md §4.4/§6.3): this metadata's device tensors are allocated by
+  // prepare_metadata() on the scheduler's "meta" stream, then read by the attention kernel on the engine's
+  // dedicated compute stream -- the caching allocator tracks "free" by allocation stream, so without calling
+  // record_stream(compute_stream) on each of them, their memory could be handed back to another allocation
+  // while the compute stream is still reading it (an intermittent illegal-memory-access, design.md §11 risk
+  // #2). Default no-op: harmless for the eager non-overlap path, which never crosses streams this way.
+  virtual void record_stream(at::cuda::CUDAStream /*compute_stream*/) {}
 };
 
 class AttnBackend {

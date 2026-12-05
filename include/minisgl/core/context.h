@@ -3,6 +3,7 @@
 // explicitly, not fetched via a global). ForwardBatch is the GPU-side counterpart of the host-side Batch
 // (minisgl::Batch, sched_core/req.h): same requests, plus the device tensors a forward pass needs.
 #include <ATen/ATen.h>
+#include <c10/cuda/CUDAStream.h>
 
 #include <memory>
 #include <vector>
@@ -26,10 +27,40 @@ struct ForwardBatch {
   at::Tensor out_loc;      // [T] int64, device: KV pool slot each token writes to
   std::unique_ptr<AttnMetadata> attn_metadata;
 
+  // Overlap scheduling only (design.md §6.3's input_tuple): when set (decode phase only), input_ids is left
+  // UNDEFINED here -- Engine::forward_async gathers it from Engine::token_pool_gpu() using these (table_idx,
+  // position) index tensors, on the compute stream, instead of the caller pre-filling input_ids on the meta
+  // stream. This keeps the actual token VALUE read strictly ordered against the previous round's token WRITE
+  // (both on the compute stream, python's _forward does the same, see scheduler.cpp's overlap_step), so the
+  // only tensors that ever cross from the meta stream to the compute stream are these index tensors --
+  // exactly what needs record_stream(), never the token values themselves.
+  at::Tensor gather_rows, gather_cols;  // [bs] int64, device; undefined => input_ids is already populated
+
   bool is_prefill() const { return phase == Batch::Phase::Prefill; }
   bool is_decode() const { return phase == Batch::Phase::Decode; }
   size_t size() const { return reqs.size(); }
   size_t padded_size() const { return padded_reqs.size(); }
+
+  // Overlap scheduling only (design.md §4.4): marks every tensor THIS CALL ALREADY HOLDS as read on
+  // compute_stream, so the caching allocator does not reclaim it back to the scheduler's "meta" stream (where
+  // it was allocated) the instant that stream is free, while a kernel on compute_stream may still be reading
+  // it. Call this AFTER building positions/out_loc/gather_rows/gather_cols (on meta_stream_) and BEFORE
+  // handing the batch to Engine::forward_async -- attn_metadata is deliberately excluded from that ordering:
+  // Engine::forward_async builds it itself, already under a compute_stream guard (see engine.cpp's
+  // run_forward/prepare_metadata), so it is never allocated on meta_stream_ in the first place and never
+  // needs recordStream -- this call is a no-op for it today, kept only so a future metadata-prep path that
+  // DOES move it earlier doesn't silently lose this protection.
+  void record_stream(at::cuda::CUDAStream compute_stream) {
+    if (gather_rows.defined()) {
+      gather_rows.record_stream(compute_stream);
+      gather_cols.record_stream(compute_stream);
+    } else {
+      input_ids.record_stream(compute_stream);
+    }
+    positions.record_stream(compute_stream);
+    out_loc.record_stream(compute_stream);
+    if (attn_metadata) attn_metadata->record_stream(compute_stream);
+  }
 };
 
 // Dependencies a model/layer needs during forward(), passed explicitly (no global). `attn_backend`/`kv_cache` are
