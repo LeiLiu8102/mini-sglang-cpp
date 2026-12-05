@@ -23,5 +23,6 @@ void HybridBackend::init_capture_graph(int64_t max_seq_len, const std::vector<in
 }
 void HybridBackend::prepare_for_capture(ForwardBatch& batch) { decode_backend_->prepare_for_capture(batch); }
 void HybridBackend::prepare_for_replay(ForwardBatch& batch) { decode_backend_->prepare_for_replay(batch); }
+bool HybridBackend::supports_cuda_graph() const { return decode_backend_->supports_cuda_graph(); }
 
 }  // namespace minisgl

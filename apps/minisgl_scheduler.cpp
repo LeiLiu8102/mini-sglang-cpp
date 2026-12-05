@@ -4,7 +4,8 @@
 //
 // usage: minisgl_scheduler --model-dir DIR --attn-backend NAME --listen ADDR --detok-addr ADDR
 //                            [--num-pages N] [--max-running-req N] [--page-size N] [--max-seq-len N]
-//                            [--cache-type radix|naive] [--max-prefill-length N] [--ready-addr ADDR]
+//                            [--cache-type radix|naive] [--max-prefill-length N] [--cuda-graph-bs N,N,...]
+//                            [--ready-addr ADDR]
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -19,9 +20,22 @@
 using namespace minisgl;
 
 namespace {
+std::vector<int64_t> parse_int_list(const std::string& s) {
+  std::vector<int64_t> out;
+  size_t start = 0;
+  while (start <= s.size()) {
+    size_t comma = s.find(',', start);
+    if (comma == std::string::npos) comma = s.size();
+    if (comma > start) out.push_back(std::stoll(s.substr(start, comma - start)));
+    start = comma + 1;
+  }
+  return out;
+}
+
 struct Args {
   std::string model_dir, attn_backend = "fa", listen_addr, detok_addr, ready_addr, cache_type = "radix";
   int64_t num_pages = 4096, max_running_req = 256, page_size = 1, max_seq_len = 0, max_prefill_length = 8192;
+  std::vector<int64_t> cuda_graph_bs;  // empty = disabled (design.md Phase 7)
 };
 
 Args parse_args(int argc, char** argv) {
@@ -43,13 +57,14 @@ Args parse_args(int argc, char** argv) {
     else if (flag == "--max-seq-len") a.max_seq_len = std::stoll(next());
     else if (flag == "--cache-type") a.cache_type = next();
     else if (flag == "--max-prefill-length") a.max_prefill_length = std::stoll(next());
+    else if (flag == "--cuda-graph-bs") a.cuda_graph_bs = parse_int_list(next());
     else { std::fprintf(stderr, "unknown flag %s\n", flag.c_str()); std::exit(2); }
   }
   if (a.model_dir.empty() || a.listen_addr.empty() || a.detok_addr.empty()) {
     std::fprintf(stderr, "usage: minisgl_scheduler --model-dir DIR --listen ADDR --detok-addr ADDR "
                           "[--attn-backend NAME] [--num-pages N] [--max-running-req N] [--page-size N] "
                           "[--max-seq-len N] [--cache-type radix|naive] [--max-prefill-length N] "
-                          "[--ready-addr ADDR]\n");
+                          "[--cuda-graph-bs N,N,...] [--ready-addr ADDR]\n");
     std::exit(2);
   }
   if (a.cache_type != "radix" && a.cache_type != "naive") {
@@ -100,6 +115,7 @@ int main(int argc, char** argv) {
   ecfg.max_running_req = a.max_running_req;
   ecfg.page_size = a.page_size;
   ecfg.num_pages = a.num_pages;
+  ecfg.cuda_graph_bs = a.cuda_graph_bs;
 
   Scheduler sched(ecfg, [&] {
     SchedConfig scfg;

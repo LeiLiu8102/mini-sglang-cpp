@@ -33,6 +33,11 @@ class AttnBackend {
   virtual void init_capture_graph(int64_t /*max_seq_len*/, const std::vector<int64_t>& /*bs_list*/) {}
   virtual void prepare_for_capture(ForwardBatch& /*batch*/) {}
   virtual void prepare_for_replay(ForwardBatch& /*batch*/) {}
+  // True iff the three hooks above are actually implemented (not just inherited no-ops). Engine checks this
+  // before enabling CUDA graphs so an unsupported backend (e.g. "fi": its capture path would need flashinfer's
+  // own CUDAGraphBatchDecodeWithPagedKVCacheWrapper, not ported -- design.md Phase 7's scope note) fails at
+  // construction with a clear message instead of crashing on a null attn_metadata during the first capture.
+  virtual bool supports_cuda_graph() const { return false; }
 };
 
 class KVCachePool;  // fwd-declared: kvcache/pool.h

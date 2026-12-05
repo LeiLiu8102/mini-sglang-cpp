@@ -23,6 +23,15 @@ std::vector<int32_t> cumsum0(const std::vector<int32_t>& v) {
 }
 }  // namespace
 
+FACaptureData FACaptureData::create(int64_t max_bs, int64_t max_pages, at::Device device) {
+  FACaptureData c;
+  c.cache_seqlens = at::ones({max_bs}, at::TensorOptions().dtype(at::kInt).device(device));
+  c.cu_seqlens_k = at::arange(0, max_bs + 1, at::TensorOptions().dtype(at::kInt).device(device));
+  c.cu_seqlens_q = at::arange(0, max_bs + 1, at::TensorOptions().dtype(at::kInt).device(device));
+  c.page_table = at::zeros({max_bs, max_pages}, at::TensorOptions().dtype(at::kInt).device(device));
+  return c;
+}
+
 FlashAttentionBackend::FlashAttentionBackend(KVCachePool& kv, int64_t page_size, double softmax_scale,
                                              at::Tensor* page_table_tokens)
     : kv_(kv), page_size_(page_size), scale_(softmax_scale), page_table_tokens_(page_table_tokens) {}
@@ -97,6 +106,48 @@ void FlashAttentionBackend::prepare_metadata(ForwardBatch& batch) {
   md->page_table = page_table;
   md->max_seqlen_q = max_seqlen_q;
   batch.attn_metadata = std::move(md);
+}
+
+void FlashAttentionBackend::init_capture_graph(int64_t max_seq_len, const std::vector<int64_t>& bs_list) {
+  MINISGL_CHECK(!capture_.has_value(), "FlashAttentionBackend::init_capture_graph called twice");
+  MINISGL_CHECK(!bs_list.empty(), "FlashAttentionBackend::init_capture_graph: bs_list must not be empty");
+  const int64_t max_bs = *std::max_element(bs_list.begin(), bs_list.end());
+  const int64_t max_pages = max_seq_len / page_size_;
+  capture_ = FACaptureData::create(max_bs, max_pages, kv_.device());
+  capture_bs_ = bs_list;
+  std::sort(capture_bs_.begin(), capture_bs_.end());
+}
+
+// python's prepare_for_capture: builds FAMetadata directly from slices of the fixed capture buffers (NOT
+// through prepare_metadata -- the dummy batch has no real page table row to read from). The graph bakes in
+// these exact tensor addresses, which is why they must come from `capture_`, never freshly allocated.
+void FlashAttentionBackend::prepare_for_capture(ForwardBatch& batch) {
+  MINISGL_CHECK(capture_.has_value(), "FlashAttentionBackend::prepare_for_capture called before init_capture_graph");
+  const int64_t bs = static_cast<int64_t>(batch.size());
+  MINISGL_CHECK(std::find(capture_bs_.begin(), capture_bs_.end(), bs) != capture_bs_.end(),
+                "FlashAttentionBackend::prepare_for_capture: bs=", bs, " was not in the captured bs list");
+  auto md = std::make_unique<FAMetadata>();
+  md->cu_seqlens_k = capture_->cu_seqlens_k.slice(0, 0, bs + 1);
+  md->cu_seqlens_q = capture_->cu_seqlens_q.slice(0, 0, bs + 1);
+  md->cache_seqlens = capture_->cache_seqlens.slice(0, 0, bs);
+  md->page_table = capture_->page_table.slice(0, 0, bs);
+  md->max_seqlen_q = 1;  // decode only
+  batch.attn_metadata = std::move(md);
+}
+
+// python's prepare_for_replay: copies the metadata the normal prepare_metadata() already built for the real
+// (padded) batch INTO the fixed capture buffers the graph reads from -- does NOT touch batch.attn_metadata
+// itself, since the graph's replay doesn't re-read it (every address it needs was baked in at capture time).
+void FlashAttentionBackend::prepare_for_replay(ForwardBatch& batch) {
+  auto* md = static_cast<FAMetadata*>(batch.attn_metadata.get());
+  MINISGL_CHECK(md != nullptr, "FlashAttentionBackend::prepare_for_replay called without FAMetadata");
+  const int64_t bs = static_cast<int64_t>(batch.padded_size());
+  MINISGL_CHECK(capture_.has_value() && std::find(capture_bs_.begin(), capture_bs_.end(), bs) != capture_bs_.end(),
+                "FlashAttentionBackend::prepare_for_replay: bs=", bs, " was not in the captured bs list");
+  const int64_t table_len = md->page_table.size(1);
+  capture_->cu_seqlens_k.slice(0, 0, bs + 1).copy_(md->cu_seqlens_k);
+  capture_->cache_seqlens.slice(0, 0, bs).copy_(md->cache_seqlens);
+  capture_->page_table.slice(0, 0, bs).slice(1, 0, table_len).copy_(md->page_table);
 }
 
 }  // namespace minisgl

@@ -14,8 +14,8 @@
 //
 // usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] [--num-pages N]
 //                           [--max-running-req N] [--page-size N] [--cache-type radix|naive]
-//                           [--max-prefill-length N] [--ready-timeout-ms N] [--host HOST] [--port N]
-//                           [--io-threads N]
+//                           [--max-prefill-length N] [--cuda-graph-bs N,N,...] [--ready-timeout-ms N]
+//                           [--host HOST] [--port N] [--io-threads N]
 #include <drogon/drogon.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -37,6 +37,8 @@
 using namespace minisgl;
 
 namespace {
+std::string cuda_graph_bs_raw;  // kept as the raw CLI string, forwarded to the scheduler verbatim
+
 struct Args {
   std::string model_dir, attn_backend = "fa", host = "127.0.0.1", cache_type = "radix";
   int64_t num_tokenizer = 0;  // 0 => share_tokenizer: the single worker acts as both tokenizer and detokenizer
@@ -62,6 +64,7 @@ Args parse_args(int argc, char** argv) {
     else if (flag == "--page-size") a.page_size = std::stoll(next());
     else if (flag == "--cache-type") a.cache_type = next();
     else if (flag == "--max-prefill-length") a.max_prefill_length = std::stoll(next());
+    else if (flag == "--cuda-graph-bs") cuda_graph_bs_raw = next();
     else if (flag == "--ready-timeout-ms") a.ready_timeout_ms = std::stoll(next());
     else if (flag == "--host") a.host = next();
     else if (flag == "--port") a.port = static_cast<uint16_t>(std::stoi(next()));
@@ -71,8 +74,8 @@ Args parse_args(int argc, char** argv) {
   if (a.model_dir.empty()) {
     std::fprintf(stderr, "usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] "
                           "[--num-pages N] [--max-running-req N] [--page-size N] [--cache-type radix|naive] "
-                          "[--max-prefill-length N] [--ready-timeout-ms N] [--host HOST] [--port N] "
-                          "[--io-threads N]\n");
+                          "[--max-prefill-length N] [--cuda-graph-bs N,N,...] [--ready-timeout-ms N] "
+                          "[--host HOST] [--port N] [--io-threads N]\n");
     std::exit(2);
   }
   return a;
@@ -168,14 +171,16 @@ int main(int argc, char** argv) {
   const std::string tokenizer_exe = sibling_exe("minisgl_tokenizer");
   const std::string frontend_addr = std::string("ipc://") + dir + "/frontend";
 
+  std::vector<std::string> scheduler_args = {
+      "--model-dir", a.model_dir, "--attn-backend", a.attn_backend, "--listen", backend_addr,
+      "--detok-addr", detok_addr, "--num-pages", std::to_string(a.num_pages),
+      "--max-running-req", std::to_string(a.max_running_req), "--page-size",
+      std::to_string(a.page_size), "--cache-type", a.cache_type, "--max-prefill-length",
+      std::to_string(a.max_prefill_length), "--ready-addr", ready_addr};
+  if (!cuda_graph_bs_raw.empty()) { scheduler_args.push_back("--cuda-graph-bs"); scheduler_args.push_back(cuda_graph_bs_raw); }
+
   std::vector<Child> children;
-  children.push_back({spawn(scheduler_exe,
-                             {"--model-dir", a.model_dir, "--attn-backend", a.attn_backend, "--listen", backend_addr,
-                              "--detok-addr", detok_addr, "--num-pages", std::to_string(a.num_pages),
-                              "--max-running-req", std::to_string(a.max_running_req), "--page-size",
-                              std::to_string(a.page_size), "--cache-type", a.cache_type, "--max-prefill-length",
-                              std::to_string(a.max_prefill_length), "--ready-addr", ready_addr}),
-                       "scheduler"});
+  children.push_back({spawn(scheduler_exe, scheduler_args), "scheduler"});
   children.push_back({spawn(tokenizer_exe,
                              {"--snapshot", a.model_dir, "--listen", detok_addr, "--create", "1", "--backend-addr",
                               backend_addr, "--frontend-addr", frontend_addr,

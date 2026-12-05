@@ -45,24 +45,34 @@ std::vector<Detokenize> Scheduler::step() {
   sync_page_table_rows_to_device(*batch);
 
   ForwardBatch fb;
-  fb.reqs = fb.padded_reqs = batch->reqs;
+  fb.reqs = batch->reqs;
   fb.phase = batch->phase;
+  // python's Scheduler._prepare_batch: pad_batch() runs BEFORE positions/input_ids/out_loc are built, and
+  // those are built from padded_reqs (not reqs) -- the padding rows need real entries too, or the extra
+  // rows a captured graph expects would read uninitialized/stale buffer contents.
+  engine_.pad_batch(fb);
 
+  const PageTable& pt = core_.page_table();
   std::vector<int32_t> pos_vec, ext_ids;
-  for (const auto& req : batch->reqs) {
+  std::vector<int64_t> out_loc_vec;
+  for (const auto& req : fb.padded_reqs) {
+    if (req->uid == Engine::kDummyReqUid) {
+      // The dummy row's CPU-side PageTable row is never written (sched_core reserves it but no real
+      // request ever occupies it), so its KV write must go to the Engine's reserved dummy page instead of
+      // reading that always-zero row -- see engine.h's dummy_out_loc() comment.
+      pos_vec.push_back(0);
+      ext_ids.push_back(0);
+      out_loc_vec.push_back(engine_.dummy_out_loc());
+      continue;
+    }
     for (int64_t p = req->cached_len; p < req->device_len; ++p) {
       pos_vec.push_back(static_cast<int32_t>(p));
       ext_ids.push_back(req->input_ids[static_cast<size_t>(p)]);
+      out_loc_vec.push_back(pt.at(req->table_idx, p));
     }
   }
   fb.positions = to_device_i32(pos_vec, engine_cfg_.device);
   fb.input_ids = to_device_i32(ext_ids, engine_cfg_.device);
-
-  std::vector<int64_t> out_loc_vec;
-  const PageTable& pt = core_.page_table();
-  for (const auto& req : batch->reqs) {
-    for (int64_t p = req->cached_len; p < req->device_len; ++p) out_loc_vec.push_back(pt.at(req->table_idx, p));
-  }
   fb.out_loc = at::tensor(out_loc_vec, at::TensorOptions().dtype(at::kLong)).to(engine_cfg_.device);
 
   at::Tensor next_tokens_cpu = engine_.forward_and_sample(fb);

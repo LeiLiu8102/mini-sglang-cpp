@@ -18,6 +18,7 @@ class HybridBackend final : public AttnBackend {
   void init_capture_graph(int64_t max_seq_len, const std::vector<int64_t>& bs_list) override;
   void prepare_for_capture(ForwardBatch& batch) override;
   void prepare_for_replay(ForwardBatch& batch) override;
+  bool supports_cuda_graph() const override;
 
  private:
   std::unique_ptr<AttnBackend> prefill_backend_, decode_backend_;

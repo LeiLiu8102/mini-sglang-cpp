@@ -1044,13 +1044,60 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 `/generate` 端点仍是非流式（design.md §6.1 把它标注为"原版保留"的次要端点，原版本身在这个端点上是流式
 的，但本阶段的验收点集中在 `/v1/chat/completions`，没有要求 `/generate` 一并改造）。
 
-### Phase 7 — CUDA Graph + Overlap Scheduling `[Pod]`
+### Phase 7 — CUDA Graph + Overlap Scheduling `[Pod]` 🔶 CUDA Graph 部分已完成并在 A10G 上验证；Overlap Scheduling 未开始
 
 内容：`GraphRunner`（`at::cuda::CUDAGraph`）、`pad_batch`、attention backend 的 capture/replay 三函数、`overlap_loop`、双 stream、`recordStream`、pinned ring。
 验收：
 - graph on/off、overlap on/off 四种组合，greedy 输出完全一致。
 - decode 吞吐：graph 打开后相对关闭应有可见提升，且提升幅度与 Python 版在同一量级（先在 pod 上测出 Python 版的 graph on/off 比值作为基线，再要求 C++ 版比值不低于它的 80%）。**不预设绝对数字**。
 - `compute-sanitizer --tool memcheck` 与 `racecheck` 跑 overlap 路径无报错；**长跑 30 分钟随机请求无 IMA**（这是 §4.4 的 recordStream 问题的主要检验）。
+
+**CUDA Graph 部分完成记录（2026-12-05）**：
+
+- `include/minisgl/engine/graph.h` + `src/engine/graph.cpp`：`GraphCaptureBuffer`（固定地址的 device
+  staging buffer，`set_batch`/`copy_from` 分别对应 capture 期的"让 batch 指向这块内存"与 replay 期的"把真
+  实数据拷进这块内存"——这是两个语义不同的操作，最初写成一个 `bind_to` 方法后发现合并会导致 capture 期误
+  拷贝了垫片 batch 的无意义数据，拆成两个方法后才对）、`GraphRunner`（按 bs 从大到小捕获、共享一个
+  `MempoolId_t` 内存池、`pad_batch`/`can_use_cuda_graph`/`replay`/`destroy`）。不做 Python 版的
+  `_determine_cuda_graph_bs` 自动按剩余显存选 bs 列表——`EngineConfig::cuda_graph_bs` 是显式字段，猜显存阈
+  值需要真实硬件调优数据，这个港口没有理由自己编一个。
+- `include/minisgl/attention/base.h` 新增 `AttnBackend::supports_cuda_graph()`（默认 `false`），
+  `Engine` 构造时若 `cuda_graph_bs` 非空而后端不支持就 `MINISGL_CHECK` 失败退出，而不是在第一次 capture 时
+  读到空的 `attn_metadata` 崩溃。`fa`（`FlashAttentionBackend`）实现了完整的
+  `init_capture_graph`/`prepare_for_capture`/`prepare_for_replay` 三函数（`FACaptureData`，镜像原版
+  `fa.py` 的 `FACaptureData`/`BaseCaptureData`）并返回 `true`；`fi`（`FlashInferBackend`）保持默认
+  `false`——它的 capture 路径需要 flashinfer 自己的 `CUDAGraphBatchDecodeWithPagedKVCacheWrapper`，原版这
+  条路径本身就相当复杂（为 graph 单独建一套 wrapper 并替换 `metadata.wrapper`），本阶段未实现，留给需要
+  "fi + graph"组合时再做；`HybridBackend` 把 `supports_cuda_graph()` 转发给它的 decode backend（与三个
+  capture/replay 钩子一致的转发规则）。
+- `Engine`：无条件多分配 1 页 KV + 1 行 page table（python `Engine.__init__` 的
+  `num_pages=self.num_pages + 1`），即使 graph 关闭也分配（开销可忽略，换来"graph 配置项本身不改变其余代
+  码路径"）。`cuda_graph_bs` 非空时构造一个 `dummy_req_`（`uid=-1`，固定 `table_idx=max_running_req`，
+  `output_len=1`）并把它的 page table 行指向这多分配出来的那一页。新增 `pad_batch()`（转发给
+  `GraphRunner::pad_batch`，graph 关闭时是 `padded_reqs = reqs` 的纯传递）与 `dummy_out_loc()`
+  （dummy 行的 KV 写入目标——必须用这个值，不能读 CPU 侧 `PageTable` 里 dummy 行那一格，因为 sched_core 从
+  不写它，永远是初始化值 0，若真的拿它当 out_loc 会把 dummy 行的 KV 错误地写回真实请求的第 0 号 slot）。
+- `Scheduler::step()`：python 版 `_prepare_batch` 的"先 `pad_batch`，再从 `padded_reqs`（不是 `reqs`）构
+  建 positions/input_ids/out_loc"这个顺序必须原样保留——最初写成从 `reqs` 构建，CUDA graph 场景下补齐的
+  垫片行就完全没有对应的 position/input_id/out_loc 数据，graph replay 读到的会是上一次 replay 残留的垫片
+  数据而不是这次该填的值。改正后 `step()` 遍历 `fb.padded_reqs`，真实请求按原逻辑算，`uid ==
+  Engine::kDummyReqUid` 的垫片行用 `engine_.dummy_out_loc()` 固定填充。
+- **验收标准达成（graph on/off 部分，overlap 部分未做）**：`tests/gpu/test_cuda_graph.cpp` 两个 case——
+  (1) 单请求顺序驱动（decode batch size 恒为 1，bs_list={1,2,4}）；(2) 全部 golden case 并发提交（真实
+  decode batch size 在 1~3 之间波动，真正触发多行 padding，而不只是 bs=1 的退化情形）——两者在 graph
+  开/关下输出逐 token 完全一致（同一 C++ 二进制内部 A/B 对拍，不像跨语言对拍需要容忍 bf16 噪声：graph 只
+  是把同一组算子录成一次性回放，数值上理应与 eager 执行完全相同）。`compute-sanitizer --tool memcheck`
+  跑两个 case 均 0 错误。另外通过真实 `minisgl_launcher --cuda-graph-bs 1,2,4,8` 全链路验证：5 个并发
+  HTTP 请求（真实触发多行 decode batch + padding）全部返回正确且相同的续写文本，显存在请求前后保持不变
+  （1471 MiB，无泄漏）。`apps/minisgl_scheduler.cpp`/`minisgl_launcher.cpp` 新增 `--cuda-graph-bs
+  N,N,...` CLI 参数（逗号分隔的整数列表），默认不传即不启用，与 `fi`/`fa,fi` 等既有配置的行为完全不受影
+  响（已用 `test_scheduler`/`test_qwen2_oracle` 既有回归测试确认：graph 禁用路径下的输出与 Phase 5/Phase
+  4 验证时逐字节一致，0 回归）。
+- **Overlap scheduling（双 stream、`recordStream`、pinned ring）尚未开始**：这是 §11 风险表 Top 3 的那部
+  分，需要先把 Scheduler 的 token pool 迁到 GPU 常驻（当前实现里 decode 续写 token 走 CPU
+  `next_tokens_cpu` 往返，是 overlap 调度要消除的那个同步点本身），工作量与风险都明显大于 CUDA graph 这一
+  半，决定分两次提交分别验证，而不是把两个子功能混在一次大改动里一起验证——这样任何一半出问题时能更快定
+  位是 graph 还是 overlap 的 bug。
 
 ### Phase 8 — Tensor Parallelism `[Pod, 4×A10G]`
 
