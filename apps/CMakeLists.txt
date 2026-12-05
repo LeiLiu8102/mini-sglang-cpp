@@ -15,3 +15,13 @@ if(MINISGL_BUILD_GPU)
   set_target_properties(app_scheduler PROPERTIES OUTPUT_NAME minisgl_scheduler)
   minisgl_target_defaults(app_scheduler)
 endif()
+
+# minisgl_launcher itself needs no CUDA/libtorch (it only fork/execs sibling binaries), but uses
+# prctl(PR_SET_PDEATHSIG) (<sys/prctl.h>), which is Linux-only -- matches where the multi-process deployment
+# this launches actually runs (design.md §6.2); not part of the Mac-buildable L0 subset (§5.4).
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(app_launcher minisgl_launcher.cpp)
+  target_link_libraries(app_launcher PRIVATE minisgl_ipc)
+  set_target_properties(app_launcher PROPERTIES OUTPUT_NAME minisgl_launcher)
+  minisgl_target_defaults(app_launcher)
+endif()

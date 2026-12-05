@@ -1,0 +1,224 @@
+// python/minisgl/server/launch.py::launch_server's subprocess half (design.md §6.2). fork()+execv() (NOT bare
+// fork -- CUDA/ZMQ contexts and libtorch's internal threads are fork-unsafe, so every child must exec a clean
+// process image) the scheduler and tokenizer/detokenizer executables, wait for a ready handshake from each
+// (WITH a timeout -- Python's bare `ack_queue.get()` has none and hangs forever if a child fails to start,
+// design.md explicitly calls this out as a bug not to inherit), then monitor them for the process lifetime:
+// any child's abnormal exit triggers SIGTERM-then-SIGKILL of all the others. Does not itself run the API
+// server (that's §6.1/apps/minisgl_api_server.cpp, not yet written) -- this binary covers the backend process
+// tree only, which is independently testable via the "kill any child, verify cleanup" acceptance criterion
+// (design.md §9 Phase 5's 4th bullet).
+//
+// Linux-only (prctl(PR_SET_PDEATHSIG) has no portable equivalent) -- matches where this actually runs; the
+// project's Mac-buildable L0 subset (design.md §5.4) never includes apps/.
+//
+// usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] [--num-pages N]
+//                           [--max-running-req N] [--ready-timeout-ms N]
+// Prints "BACKEND_READY" to stdout once every child is up, then blocks until a child dies or SIGINT/SIGTERM.
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cerrno>
+#include <csignal>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "minisgl/ipc/queue.h"
+
+using namespace minisgl;
+
+namespace {
+struct Args {
+  std::string model_dir, attn_backend = "fa";
+  int64_t num_tokenizer = 0;  // 0 => share_tokenizer: the single worker acts as both tokenizer and detokenizer
+  int64_t num_pages = 4096, max_running_req = 256;
+  int64_t ready_timeout_ms = 30000;
+};
+
+Args parse_args(int argc, char** argv) {
+  Args a;
+  for (int i = 1; i < argc; ++i) {
+    std::string flag = argv[i];
+    auto next = [&]() -> std::string {
+      if (i + 1 >= argc) { std::fprintf(stderr, "missing value for %s\n", flag.c_str()); std::exit(2); }
+      return argv[++i];
+    };
+    if (flag == "--model-dir") a.model_dir = next();
+    else if (flag == "--attn-backend") a.attn_backend = next();
+    else if (flag == "--num-tokenizer") a.num_tokenizer = std::stoll(next());
+    else if (flag == "--num-pages") a.num_pages = std::stoll(next());
+    else if (flag == "--max-running-req") a.max_running_req = std::stoll(next());
+    else if (flag == "--ready-timeout-ms") a.ready_timeout_ms = std::stoll(next());
+    else { std::fprintf(stderr, "unknown flag %s\n", flag.c_str()); std::exit(2); }
+  }
+  if (a.model_dir.empty()) {
+    std::fprintf(stderr, "usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] "
+                          "[--num-pages N] [--max-running-req N] [--ready-timeout-ms N]\n");
+    std::exit(2);
+  }
+  return a;
+}
+
+// Async-signal-safe ONLY: set an atomic flag, nothing else (design.md §6.2's explicit rule).
+std::atomic<bool> g_stop{false};
+void on_signal(int) { g_stop.store(true); }
+
+struct Child {
+  pid_t pid;
+  std::string role;  // for log messages / "which role never came up" timeout reporting
+};
+
+// fork()+execv(): NOT a bare fork (see file header). `args` must NOT include argv[0] -- it is prepended here.
+pid_t spawn(const std::string& exe, const std::vector<std::string>& args) {
+  const pid_t pid = fork();
+  if (pid < 0) { std::perror("fork"); std::exit(1); }
+  if (pid == 0) {
+    prctl(PR_SET_PDEATHSIG, SIGTERM);  // orphaned (launcher killed with -9) children self-terminate
+    std::vector<char*> argv;
+    argv.push_back(const_cast<char*>(exe.c_str()));
+    for (const auto& a : args) argv.push_back(const_cast<char*>(a.c_str()));
+    argv.push_back(nullptr);
+    execv(exe.c_str(), argv.data());
+    std::perror(("execv " + exe).c_str());  // only reached on exec failure
+    std::_Exit(127);
+  }
+  return pid;
+}
+
+void kill_all(const std::vector<Child>& children, int sig) {
+  for (const auto& c : children) kill(c.pid, sig);
+}
+
+// unlink() every ipc:// socket file under `dir`, then rmdir() the now-empty directory. design.md §6.2: the
+// launcher (unlike Python, which relies on process death alone) must do this explicitly -- a `kill -9` of the
+// launcher ITSELF will still leave these behind (no handler runs), which design.md §10 accepts as a known gap
+// mitigated by "clean stale same-prefix files at next startup", not attempted here.
+void cleanup_sockets(const std::string& dir) {
+  for (const char* name : {"ready", "backend", "detok", "tok", "frontend"}) unlink((dir + "/" + name).c_str());
+  rmdir(dir.c_str());
+}
+
+// Resolves a sibling executable relative to the launcher's OWN binary location (not relative to the current
+// working directory, which the launcher's caller should not have to control) via /proc/self/exe (Linux-only,
+// matches this file's prctl dependency).
+std::string sibling_exe(const std::string& name) {
+  char buf[4096];
+  const ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n <= 0) { std::perror("readlink /proc/self/exe"); std::exit(1); }
+  buf[n] = '\0';
+  std::string self(buf);
+  const size_t slash = self.rfind('/');
+  return (slash == std::string::npos ? std::string() : self.substr(0, slash + 1)) + name;
+}
+
+// SIGTERM everyone, give them a moment, SIGKILL anyone still alive. Used both on abnormal-child-exit and on
+// our own graceful shutdown.
+void terminate_all(const std::vector<Child>& children) {
+  kill_all(children, SIGTERM);
+  for (int waited_ms = 0; waited_ms < 3000; waited_ms += 50) {
+    bool any_alive = false;
+    for (const auto& c : children) {
+      if (waitpid(c.pid, nullptr, WNOHANG) == 0) any_alive = true;
+    }
+    if (!any_alive) return;
+    usleep(50000);
+  }
+  kill_all(children, SIGKILL);
+  for (const auto& c : children) waitpid(c.pid, nullptr, 0);
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+  Args a = parse_args(argc, argv);
+
+  struct sigaction sa{};
+  sa.sa_handler = on_signal;
+  sigaction(SIGINT, &sa, nullptr);
+  sigaction(SIGTERM, &sa, nullptr);
+
+  char tmp_template[] = "/tmp/minisgl_launcher.XXXXXX";
+  const char* dir = mkdtemp(tmp_template);
+  if (!dir) { std::perror("mkdtemp"); return 1; }
+  const std::string ready_addr = std::string("ipc://") + dir + "/ready";
+  const std::string backend_addr = std::string("ipc://") + dir + "/backend";
+  const std::string detok_addr = std::string("ipc://") + dir + "/detok";
+  const std::string tok_addr = a.num_tokenizer > 0 ? std::string("ipc://") + dir + "/tok" : detok_addr;
+
+  ipc::Socket ready_channel(zmq::socket_type::pull, ready_addr, ipc::Bind::Create);
+  const std::string scheduler_exe = sibling_exe("minisgl_scheduler");
+  const std::string tokenizer_exe = sibling_exe("minisgl_tokenizer");
+  const std::string frontend_addr = std::string("ipc://") + dir + "/frontend";
+
+  std::vector<Child> children;
+  children.push_back({spawn(scheduler_exe,
+                             {"--model-dir", a.model_dir, "--attn-backend", a.attn_backend, "--listen", backend_addr,
+                              "--detok-addr", detok_addr, "--num-pages", std::to_string(a.num_pages),
+                              "--max-running-req", std::to_string(a.max_running_req), "--ready-addr", ready_addr}),
+                       "scheduler"});
+  children.push_back({spawn(tokenizer_exe,
+                             {"--snapshot", a.model_dir, "--listen", detok_addr, "--create", "1", "--backend-addr",
+                              backend_addr, "--frontend-addr", frontend_addr,
+                              "--ready-addr", ready_addr, "--role", "detokenizer"}),
+                       "detokenizer"});
+  for (int64_t i = 0; i < a.num_tokenizer; ++i) {
+    children.push_back({spawn(tokenizer_exe,
+                               {"--snapshot", a.model_dir, "--listen", tok_addr, "--create", "0", "--backend-addr",
+                                backend_addr, "--frontend-addr", frontend_addr,
+                                "--ready-addr", ready_addr, "--role", "tokenizer-" + std::to_string(i)}),
+                         "tokenizer-" + std::to_string(i)});
+  }
+
+  // 1 scheduler + 1 detokenizer + num_tokenizer tokenizers (design.md §6.2: "N+2" where N=num_tokenizer).
+  const size_t expected_acks = children.size();
+  size_t acked = 0;
+  const auto deadline_ms = a.ready_timeout_ms;
+  int64_t waited_ms = 0;
+  while (acked < expected_acks) {
+    auto msg = ready_channel.recv_raw(std::chrono::milliseconds(100));
+    if (msg) { std::fprintf(stderr, "launcher: %s\n", msg->c_str()); ++acked; continue; }
+    waited_ms += 100;
+    if (waited_ms >= deadline_ms) {
+      std::fprintf(stderr, "launcher: timed out after %lldms waiting for ready acks (%zu/%zu); roles still "
+                            "pending: ", static_cast<long long>(deadline_ms), acked, expected_acks);
+      // Best-effort "which role never came up": we don't track which acks arrived by role (ready messages are
+      // free-form strings), so report all roles that were spawned -- good enough to point at the right log.
+      for (const auto& c : children) std::fprintf(stderr, "%s ", c.role.c_str());
+      std::fprintf(stderr, "\n");
+      terminate_all(children);
+      cleanup_sockets(dir);
+      return 1;
+    }
+  }
+  std::printf("BACKEND_READY\n");
+  std::fflush(stdout);
+
+  // Monitor: waitpid(-1)-style loop over our specific children (unlike the original's catch-all forever
+  // scheduler process, here we poll because we also need to notice our OWN g_stop flag promptly).
+  while (!g_stop.load()) {
+    int status = 0;
+    const pid_t dead = waitpid(-1, &status, WNOHANG);
+    if (dead > 0) {
+      for (auto it = children.begin(); it != children.end(); ++it) {
+        if (it->pid == dead) {
+          std::fprintf(stderr, "launcher: child '%s' (pid %d) exited unexpectedly (status %d); "
+                                "terminating the rest\n", it->role.c_str(), dead, status);
+          children.erase(it);
+          break;
+        }
+      }
+      terminate_all(children);
+      cleanup_sockets(dir);
+      return 1;
+    }
+    usleep(50000);
+  }
+
+  std::fprintf(stderr, "launcher: shutting down gracefully\n");
+  terminate_all(children);
+  cleanup_sockets(dir);
+  return 0;
+}
