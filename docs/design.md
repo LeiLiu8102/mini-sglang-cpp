@@ -917,7 +917,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 `adjust_config` 的 auto-backend 选择逻辑（`is_sm100_supported()` 等机器探测，必须在真实 GPU 上写/测，且
 这类探测本身更适合留到有多种 GPU 型号可测时再做）。
 
-### Phase 5 — 多进程骨架：tokenizer / detokenizer / scheduler(单 rank) / launcher / 最简 HTTP `[Pod]`
+### Phase 5 — 多进程骨架：tokenizer / detokenizer / scheduler(单 rank) / launcher / 最简 HTTP `[Pod]` ✅ **已完成，四条验收标准全部在 A10G 上通过**
 
 内容：`tokenizer/`（tokenizers-cpp + minja + 增量 detok）、`scheduler/` 主循环（**先 `normal_loop`，不 overlap**）、`apps/` 全部可执行文件、launcher 的 fork/exec/ready/监控、api_server（先非流式 `/v1/chat/completions`）。
 验收：
@@ -925,6 +925,54 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 - Detokenizer 中英混合、emoji 的流式输出拼接后 == 一次性 decode 的结果。
 - `curl` 一个请求返回正确文本；Python `openai` SDK 能调通。
 - kill 任一子进程后 launcher 在 5 秒内清理所有进程且无残留 `/tmp/minisgl_*` socket。
+
+**完成记录（2026-12-04/05）**：
+
+- 依赖接入：`tokenizers-cpp`（只 Populate、自己跑 `cargo build --release`，不 `add_subdirectory` 它自带的
+  sentencepiece/msgpack-cxx）、`minja`（只 Populate，避开其 CMake 在配置期跑 Python 测试的坑；仓库改用维护中
+  的 `ochafik/minja` fork，`google/minja` 已 archived）、Drogon v1.9.14（真的 `add_subdirectory`，`trantor`
+  走 `GIT_SUBMODULES`，关掉 ORM/examples/ctl）。三者在 Mac 和 pod 上都验证过冷构建成功。
+- `TokenizeManager`/`DetokenizeManager`（`src/tokenizer/`）：chat template 渲染对 Qwen2.5/Qwen3/Llama-3.1/
+  Mistral 四个模型族、含 system/多轮/中英混合 case，与 `transformers.apply_chat_template` 逐字节一致
+  （`apply_polyfills=false`）。过程中命中了设计里提前标注的"双 BOS"坑：Python `tokenizer.encode(prompt)`
+  默认 `add_special_tokens=True`，对 Llama-3/Mistral 会在已经包含 BOS 的 chat-template 渲染文本上再加一次
+  BOS——这是原版真实行为，不是 bug，C++ 版手动复刻了这个 TemplateProcessing 行为（`tokenizers-cpp` 的
+  `Tokenizer::Encode` 基类接口把 `add_special_tokens` 硬编码成 `false`，拿不到原生支持）。Detokenizer 的
+  offset 运算全部走新写的 `minisgl::utf8` 代码点工具（而不是 `std::string` 的按字节操作）——这是设计里标注
+  的本阶段最高风险点，用真实 BPE token 序列（混合中英文 emoji）做了流式拼接 vs 一次性 decode 的对拍，通过。
+- `TokenizerWorker`（`src/tokenizer/worker.cpp`）+ `apps/minisgl_tokenizer.cpp`：复刻
+  `tokenize_worker` 的收发循环，同一个二进制靠 `--listen` 不同决定扮演 tokenizer/detokenizer/两者共用。
+- `Engine`/`Sampler`（`src/engine/`，greedy only）+ `Scheduler`（`src/scheduler/`，只实现 `normal_loop`，
+  `overlap_loop` 留给 Phase 7）+ `apps/minisgl_scheduler.cpp`：把已经在 Phase 2 验证过的纯逻辑
+  `SchedulerCore` 接上真实 GPU 前向。`tests/gpu/test_scheduler.cpp` 用真实 paging/table/cache 路径跑通
+  `test_qwen2_oracle.cpp` 的同一个 golden 文件，三个 case、一次容忍的近似并列 flip、零真实不一致。
+- `apps/minisgl_launcher.cpp`：`fork()+execv()`（不是裸 fork）启动 scheduler/tokenizer，`ipc://` ready
+  channel 做就绪握手（**带超时**，不像原版会无限挂住），`prctl(PR_SET_PDEATHSIG)` 防止孤儿进程，
+  `waitpid(-1)` 监控线程 + 任一子进程异常退出就 SIGTERM→SIGKILL 全部兄弟进程并 `unlink` 所有 socket 文件。
+  在 A10G pod 上实测：`kill -9` scheduler 子进程后，launcher 在 1 秒内（验收线是 5 秒）完成清理，无残留
+  进程、GPU 显存归零、无残留 `/tmp/minisgl_launcher.*` socket。
+- `ApiServer`（`src/http/`，Drogon）：**一次性实现了 §4.6/§6.1 的完整并发方案**（专用 ZMQ 线程 +
+  mutex+deque 的 MPSC 队列 + `inproc://` 唤醒 + `trantor::EventLoop::queueInLoop` 跨线程回调投递），而不是
+  为"只做非流式"先简化——`ReplyChannel`/`RequestTable` 这套机制本来就是给以后的 SSE 流式输出用的。按设计
+  §6.2 的图，**launcher 自己的进程**在拉起 scheduler/tokenizer 子进程之后直接跑 api_server（不是单独起一个
+  进程），和原版"同一个进程既 spawn 子进程又跑 uvicorn"一致。注册了 `/v1`、`/v1/models`、
+  `/v1/chat/completions`（非流式；`stream=true` 返回 400）、`/generate`。
+  - 过程中在 pod 上实测真实请求时抓到一个真的 use-after-free（`gdb` 实锤的 SIGSEGV，不是猜测）：收集回复
+    的 lambda 在还需要读取自己捕获的 `on_done`/`accumulated` 之前就把自己所在的 `std::function` 清空了
+    （`*drain = nullptr`，本意是打破 `shared_ptr<function>` 的自引用环），而清空一个 `std::function` 会销
+    毁它当前目标的闭包——这个闭包正是当时在执行的这个 lambda 自己。修法：先把要用的东西拷出来，再清空。
+  - 又实测发现一个真的功能缺失：`minisgl_scheduler` 从来没设置过 `SchedConfig::eos_token_id`，导致 greedy
+    生成永远不会在 EOS 处提前停，总是跑到 `max_tokens`。原版 `Scheduler.__init__` 会自己加载一份 tokenizer，
+    唯一目的就是读 `eos_token_id`（从不用它来 tokenize/detokenize，那是另一个 tokenizer 进程的事）。新增
+    `minisgl::resolve_eos_token_id()`（`src/tokenizer/eos.{h,cpp}`），刻意不基于 `TokenizeManager`（它的
+    构造函数要求 chat_template 必须存在，和"只是要读一个 EOS id"没关系，会让 scheduler 的启动莫名其妙依赖
+    一个它本来不需要的文件）。
+  - 端到端实测：真实的 `openai` Python SDK 的 `client.chat.completions.create()` 打到 C++ server 上，拿到
+    正确的 `finish_reason="stop"` 的回复——这正是验收标准第三条。
+
+**本阶段未做**（不在验收范围内）：SSE 流式输出（`ReplyChannel::wake` 的 `queueInLoop` 机制已经就位，但目前
+没有任何 handler 真正用它分块推送）；`num_tokenizer > 1`（多个独立 tokenizer 进程）未实测，只测过
+`num_tokenizer=0` 的共享 tokenizer/detokenizer 路径；shell 模式（§6.6，design.md 本就把它标为低优先级）。
 
 ### Phase 6 — Radix cache 接入 + Chunked Prefill + page size `[Pod]`
 
