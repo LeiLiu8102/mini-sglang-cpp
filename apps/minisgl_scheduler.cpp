@@ -36,7 +36,7 @@ std::vector<int64_t> parse_int_list(const std::string& s) {
 }
 
 struct Args {
-  std::string model_dir, attn_backend = "fa", listen_addr, detok_addr, ready_addr, cache_type = "radix";
+  std::string model_dir, attn_backend = "fa", moe_backend = "fused", listen_addr, detok_addr, ready_addr, cache_type = "radix";
   int64_t num_pages = 4096, max_running_req = 256, page_size = 1, max_seq_len = 0, max_prefill_length = 8192;
   std::vector<int64_t> cuda_graph_bs;  // empty = disabled (design.md Phase 7)
   bool overlap = false;  // design.md Phase 7's overlap_loop; off by default, same as python's non-default env
@@ -57,6 +57,7 @@ Args parse_args(int argc, char** argv) {
     };
     if (flag == "--model-dir") a.model_dir = next();
     else if (flag == "--attn-backend") a.attn_backend = next();
+    else if (flag == "--moe-backend") a.moe_backend = next();
     else if (flag == "--listen") a.listen_addr = next();
     else if (flag == "--detok-addr") a.detok_addr = next();
     else if (flag == "--ready-addr") a.ready_addr = next();
@@ -165,6 +166,7 @@ int main(int argc, char** argv) {
   EngineConfig ecfg;
   ecfg.model_dir = a.model_dir;
   ecfg.attn_backend_name = a.attn_backend;
+  ecfg.moe_backend_name = a.moe_backend;
   ecfg.max_running_req = a.max_running_req;
   ecfg.page_size = a.page_size;
   ecfg.num_pages = a.num_pages;

@@ -23,6 +23,7 @@
 #include "minisgl/kvcache/pool.h"
 #include "minisgl/models/base.h"
 #include "minisgl/models/config.h"
+#include "minisgl/moe/base.h"
 #include "minisgl/sched_core/req.h"
 
 namespace minisgl {
@@ -30,6 +31,9 @@ namespace minisgl {
 struct EngineConfig {
   std::string model_dir;
   std::string attn_backend_name = "fa";
+  // Only constructed/used when model_config().is_moe() (design.md §5.5/§9: "auto" always resolves to "fused",
+  // the only backend registered so far -- python's own auto-select has the same single option today).
+  std::string moe_backend_name = "fused";
   int64_t max_running_req = 256;
   int64_t page_size = 1;
   int64_t num_pages = 0;        // required: Phase 5 does not replicate _determine_num_pages's free-memory probe
@@ -146,6 +150,7 @@ class Engine {
   DistributedHandles dist_;
   std::unique_ptr<KVCachePool> kv_;
   std::unique_ptr<AttnBackend> attn_;
+  std::unique_ptr<MoeBackend> moe_;  // null unless model_cfg_.is_moe()
   std::unique_ptr<LLMModel> model_;
   Sampler sampler_;
   Context ctx_;  // reused across every forward pass AND graph capture/replay (graph.h's GraphRunner holds a

@@ -11,5 +11,5 @@ if(MINISGL_BUILD_GPU)
 
   # Concrete architectures self-register (MINISGL_REGISTER) and must not be dropped by the linker: see
   # cmake/Registration.cmake. New models: add the .cpp here.
-  minisgl_add_registration_library(minisgl_model_regs LIBS minisgl_models SOURCES qwen2.cpp qwen3.cpp llama.cpp mistral.cpp)
+  minisgl_add_registration_library(minisgl_model_regs LIBS minisgl_models SOURCES qwen2.cpp qwen3.cpp llama.cpp mistral.cpp qwen3_moe.cpp)
 endif()

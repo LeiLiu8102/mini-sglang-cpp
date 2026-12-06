@@ -32,6 +32,10 @@ void rmsnorm(at::Tensor& out, const at::Tensor& in, const at::Tensor& weight, do
 void fused_add_rmsnorm(at::Tensor& in, at::Tensor& residual, const at::Tensor& weight, double eps);
 // out[:, i] = silu(in[:, i]) * in[:, H + i]       in: [T, 2H], out: [T, H]
 void silu_and_mul(at::Tensor& out, const at::Tensor& in);
+// MoE routing: topk_weights/topk_ids (both [T, topk], out params) <- top-k of softmax(gating_output, dim=-1).
+// gating_output must be float32. Mirrors python's moe/fused.py::fused_topk's call (moe_softcapping=0,
+// correction_bias=None -- neither is used by any model this port targets).
+void topk_softmax(at::Tensor& topk_weights, at::Tensor& topk_ids, const at::Tensor& gating_output, bool renormalize);
 
 // ---- flashinfer (tvm-ffi) ---------------------------------------------------------------------------------------
 // NeoX-style rotary embedding applied in place. cos_sin_cache must be float32 [max_pos, rotary_dim].

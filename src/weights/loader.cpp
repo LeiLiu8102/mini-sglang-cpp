@@ -97,6 +97,20 @@ std::optional<MergeInfo> merge_info_for(const std::string& key) {
 
 bool starts_with(const std::string& s, const std::string& p) { return s.size() >= p.size() && s.compare(0, p.size(), p) == 0; }
 
+// python/minisgl/models/weight.py::_get_expert_stack_info. Matches a (possibly already qkv/gate_up-merged)
+// checkpoint key like "...mlp.experts.3.gate_up_proj.weight" -> (packed_key="...mlp.experts.gate_up_proj", idx=3).
+std::optional<std::pair<std::string, int64_t>> expert_stack_info_for(const std::string& key) {
+  static const std::regex kExpertPattern(R"(^(.+\.experts)\.(\d+)\.(.+)$)");
+  std::smatch m;
+  if (!std::regex_match(key, m, kExpertPattern)) return std::nullopt;
+  std::string packed_name = m[3].str();
+  const std::string kWeightSuffix = ".weight";
+  if (packed_name.size() >= kWeightSuffix.size() &&
+      packed_name.compare(packed_name.size() - kWeightSuffix.size(), kWeightSuffix.size(), kWeightSuffix) == 0)
+    packed_name.erase(packed_name.size() - kWeightSuffix.size());
+  return std::make_pair(m[1].str() + "." + packed_name, std::stoll(m[2].str()));
+}
+
 std::vector<fs::path> list_safetensors_files(const std::string& dir) {
   std::vector<fs::path> files;
   for (auto& e : fs::directory_iterator(dir))
@@ -118,6 +132,7 @@ void load_weights_into(Module& model, const ModelConfig& cfg, const std::string&
   // The original materialises the same full dict at the Engine level (a dict comprehension over the generator),
   // so this does not exceed its peak memory.
   std::map<std::string, std::map<std::string, at::Tensor>> merge_buf;  // fused_key -> slot -> tensor
+  std::map<std::string, std::map<int64_t, at::Tensor>> expert_buf;     // packed_key -> expert_idx -> tensor
   std::map<std::string, at::Tensor> out;
 
   for (const auto& path : list_safetensors_files(model_dir)) {
@@ -149,10 +164,19 @@ void load_weights_into(Module& model, const ModelConfig& cfg, const std::string&
       }
 
       if (cfg.is_moe()) {
-        static const std::regex kExpertPattern(R"(^(.+\.experts)\.(\d+)\.(.+)$)");
-        if (std::smatch m; std::regex_match(final_name, m, kExpertPattern))
-          throw Error("MoE expert weight stacking is not implemented yet (deferred to a later phase, design.md §5.5): '" +
-                      final_name + "'");
+        if (auto ei = expert_stack_info_for(final_name)) {
+          auto& [packed_key, expert_idx] = *ei;
+          auto& slots = expert_buf[packed_key];
+          slots[expert_idx] = std::move(final_tensor);
+          if (static_cast<int64_t>(slots.size()) != cfg.num_experts) continue;  // wait for the remaining experts
+          std::vector<at::Tensor> parts;
+          parts.reserve(slots.size());
+          for (int64_t e = 0; e < cfg.num_experts; ++e) parts.push_back(slots.at(e));
+          expert_buf.erase(packed_key);
+          if (out.count(packed_key)) throw Error("duplicate checkpoint key after merging: '" + packed_key + "'");
+          out.emplace(packed_key, at::stack(parts, 0));
+          continue;
+        }
       }
       if (out.count(final_name)) throw Error("duplicate checkpoint key after merging: '" + final_name + "'");
       out.emplace(std::move(final_name), std::move(final_tensor));
@@ -162,6 +186,11 @@ void load_weights_into(Module& model, const ModelConfig& cfg, const std::string&
     std::string keys;
     for (auto& [k, _] : merge_buf) keys += (keys.empty() ? "" : ", ") + k;
     throw Error("incomplete merge groups in checkpoint: " + keys);
+  }
+  if (!expert_buf.empty()) {
+    std::string keys;
+    for (auto& [k, _] : expert_buf) keys += (keys.empty() ? "" : ", ") + k;
+    throw Error("incomplete expert tensors in checkpoint: " + keys);
   }
 
   // python's ParallelLMHead.load_state_dict: when tie_word_embeddings is set, LMHead registers no parameter

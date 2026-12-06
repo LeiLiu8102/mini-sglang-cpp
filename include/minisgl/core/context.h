@@ -16,6 +16,7 @@
 namespace minisgl {
 
 class KVCachePool;
+class MoeBackend;
 
 // One forward pass' worth of GPU-side state. Built by the engine from a (host) Batch right before calling the
 // model; owns its AttnMetadata for exactly this pass (unique_ptr: no sharing, no outliving the pass).
@@ -77,6 +78,9 @@ struct Context {
   // tp.size == 1 (TP-aware layers skip all_reduce/all_gather entirely in that case, not just no-op through it).
   TpInfo tp;
   DistributedImpl* tp_comm = nullptr;
+  // design.md §5.5/§9 Phase 9: null unless the model is MoE (Engine only constructs one when
+  // model_cfg.is_moe(), mirroring python's Engine.__init__ -- `if config.model_config.is_moe: ...`).
+  MoeBackend* moe_backend = nullptr;
 };
 
 }  // namespace minisgl

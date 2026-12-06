@@ -17,7 +17,7 @@ minisgl_target_defaults(app_api_server)
 if(MINISGL_BUILD_GPU)
   add_executable(app_scheduler minisgl_scheduler.cpp)
   target_link_libraries(app_scheduler PRIVATE minisgl_scheduler minisgl_engine minisgl_ipc minisgl_tokenizer
-                         minisgl_model_regs minisgl_attn_regs)
+                         minisgl_model_regs minisgl_attn_regs minisgl_moe_regs)
   set_target_properties(app_scheduler PROPERTIES OUTPUT_NAME minisgl_scheduler)
   minisgl_target_defaults(app_scheduler)
 endif()

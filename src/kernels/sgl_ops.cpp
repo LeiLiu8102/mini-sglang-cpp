@@ -53,6 +53,9 @@ constexpr ExpectedOp kExpected[] = {
     {"sgl_kernel::fused_add_rmsnorm",
      "sgl_kernel::fused_add_rmsnorm(Tensor($0! -> ) input, Tensor($1! -> ) residual, Tensor weight, float eps, bool enable_pdl) -> ()"},
     {"sgl_kernel::silu_and_mul", "sgl_kernel::silu_and_mul(Tensor($0! -> ) out, Tensor input) -> ()"},
+    {"sgl_kernel::topk_softmax",
+     "sgl_kernel::topk_softmax(Tensor($0! -> ) topk_weights, Tensor($1! -> ) topk_indices, Tensor gating_output, "
+     "bool renormalize, float moe_softcapping, Tensor? correction_bias) -> ()"},
     {"sgl_kernel::fwd",
      "sgl_kernel::fwd(Tensor q, Tensor k, Tensor v, Tensor? k_new, Tensor? v_new, Tensor? q_v, Tensor(a!)? out, "
      "Tensor? cu_seqlens_q, Tensor? cu_seqlens_k, Tensor? cu_seqlens_k_new, Tensor? seqused_q, Tensor? seqused_k, "
@@ -74,7 +77,7 @@ void* open_lib(const std::string& path) {
 // Operator handles are looked up once (the dispatcher lookup hashes strings) and cached for the process lifetime.
 // init() resolves them all, so the hot path never touches the dispatcher's symbol table.
 struct Handles {
-  std::optional<c10::OperatorHandle> rmsnorm, fused_add_rmsnorm, silu_and_mul, fwd;
+  std::optional<c10::OperatorHandle> rmsnorm, fused_add_rmsnorm, silu_and_mul, topk_softmax, fwd;
 };
 Handles& handles() {
   static Handles h;
@@ -138,6 +141,7 @@ void init(const ExternalLibs& libs) {
   handles().rmsnorm = resolve("sgl_kernel::rmsnorm");
   handles().fused_add_rmsnorm = resolve("sgl_kernel::fused_add_rmsnorm");
   handles().silu_and_mul = resolve("sgl_kernel::silu_and_mul");
+  handles().topk_softmax = resolve("sgl_kernel::topk_softmax");
   handles().fwd = resolve("sgl_kernel::fwd");
 
   s.rope_mod = tvm::ffi::Module::LoadFromFile(libs.flashinfer_cache + "/rope/rope.so");
@@ -166,6 +170,13 @@ void silu_and_mul(at::Tensor& out, const at::Tensor& in) {
   MINISGL_CHECK(state().ready, "kernels::init() not called");
   torch::jit::Stack st{out, in};
   handles().silu_and_mul->callBoxed(&st);
+}
+
+void topk_softmax(at::Tensor& topk_weights, at::Tensor& topk_ids, const at::Tensor& gating_output, bool renormalize) {
+  MINISGL_CHECK(state().ready, "kernels::init() not called");
+  const c10::IValue no_bias;
+  torch::jit::Stack st{topk_weights, topk_ids, gating_output, renormalize, 0.0, no_bias};
+  handles().topk_softmax->callBoxed(&st);
 }
 
 void rope_inplace(const at::Tensor& positions, at::Tensor& q, at::Tensor& k, int64_t head_size, const at::Tensor& cos_sin_cache) {

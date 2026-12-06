@@ -19,6 +19,7 @@
 #include "minisgl/common/log.h"
 #include "minisgl/kvcache/pool.h"
 #include "minisgl/models/base.h"
+#include "minisgl/moe/base.h"
 #include "minisgl/weights/loader.h"
 
 using namespace minisgl;
@@ -46,6 +47,7 @@ struct TinyEngine {
   at::TensorOptions opts;
   std::unique_ptr<KVCachePool> kv;
   std::unique_ptr<AttnBackend> attn;
+  std::unique_ptr<MoeBackend> moe;  // null unless cfg.is_moe() (design.md §5.5)
   at::Tensor page_table_tokens;
   std::unique_ptr<LLMModel> model;
 
@@ -58,6 +60,7 @@ struct TinyEngine {
                                        at::kBFloat16, device);
     attn = create_attention_backend("fa", *kv, /*page_size=*/1, std::pow(static_cast<double>(cfg.head_dim), -0.5),
                                      &page_table_tokens);
+    if (cfg.is_moe()) moe = create_moe_backend("fused");
     model = create_model(cfg, opts);
     load_weights_into(*model, cfg, snapshot_dir, opts);
   }
@@ -100,6 +103,7 @@ struct TinyEngine {
       ctx.page_size = 1;
       ctx.attn_backend = attn.get();
       ctx.kv_cache = kv.get();
+      ctx.moe_backend = moe.get();
       ctx.batch = &fb;
       at::Tensor logits = model->forward(ctx)[0].to(at::kFloat);
 
@@ -178,11 +182,14 @@ TEST_P(ModelOracle, GreedyGenerationMatchesPythonExactly) {
 
 // design.md §9 Phase 9: Qwen3 (per-head q/k RMSNorm), Llama-3.2 (llama3-scaled rope), TinyLlama (plain Llama,
 // no scaling), Mistral-7B (sliding_window ignored -- see config.cpp, not modeled by any backend here, matching
-// the original's own non-support for it).
+// the original's own non-support for it), Qwen3-MoE (tiny random checkpoint: exercises MoeMLP/MoELayer/the
+// "fused" (libtorch reference) MoeBackend and the loader's expert-weight stacking -- design.md §5.5).
 INSTANTIATE_TEST_SUITE_P(Architectures, ModelOracle,
                          ::testing::Values(ModelOracleCase{"Qwen3", "MINISGL_QWEN3_MODEL_SNAPSHOT", "MINISGL_QWEN3_GOLDEN_FILE"},
                                            ModelOracleCase{"Llama32", "MINISGL_LLAMA32_MODEL_SNAPSHOT", "MINISGL_LLAMA32_GOLDEN_FILE"},
                                            ModelOracleCase{"TinyLlama", "MINISGL_TINYLLAMA_MODEL_SNAPSHOT",
                                                            "MINISGL_TINYLLAMA_GOLDEN_FILE"},
-                                           ModelOracleCase{"Mistral", "MINISGL_MISTRAL_MODEL_SNAPSHOT", "MINISGL_MISTRAL_GOLDEN_FILE"}),
+                                           ModelOracleCase{"Mistral", "MINISGL_MISTRAL_MODEL_SNAPSHOT", "MINISGL_MISTRAL_GOLDEN_FILE"},
+                                           ModelOracleCase{"Qwen3Moe", "MINISGL_QWEN3_MOE_MODEL_SNAPSHOT",
+                                                           "MINISGL_QWEN3_MOE_GOLDEN_FILE"}),
                          [](const ::testing::TestParamInfo<ModelOracleCase>& p) { return p.param.name; });

@@ -77,6 +77,8 @@ Engine::Engine(const EngineConfig& cfg)
                                        cfg_.num_pages + 1, cfg_.page_size, cfg_.dtype, cfg_.device);
   attn_ = create_attention_backend(cfg_.attn_backend_name, *kv_, cfg_.page_size,
                                     std::pow(static_cast<double>(model_cfg_.head_dim), -0.5), &page_table_tokens_);
+  // design.md §5.5/§9: python's `if config.model_config.is_moe: self.moe_backend = create_moe_backend(...)`.
+  if (model_cfg_.is_moe()) moe_ = create_moe_backend(cfg_.moe_backend_name);
 
   at::TensorOptions model_opts = at::TensorOptions().dtype(cfg_.dtype).device(cfg_.device);
   model_ = create_model(model_cfg_, model_opts, cfg_.tp);
@@ -87,6 +89,12 @@ Engine::Engine(const EngineConfig& cfg)
   ctx_.kv_cache = kv_.get();
   ctx_.tp = cfg_.tp;
   ctx_.tp_comm = dist_.nccl.get();
+  ctx_.moe_backend = moe_.get();
+
+  // design.md §5.5: the reference MoE backend's per-expert loop needs a D2H sync (how many tokens each
+  // expert got) that a captured CUDA graph cannot tolerate -- CUDA graphs cannot capture a host-side branch
+  // on a just-computed device value. Disabled outright rather than silently falling back per-step.
+  if (model_cfg_.is_moe()) MINISGL_CHECK(cfg_.cuda_graph_bs.empty(), "CUDA graph capture is not supported for MoE models (design.md §5.5)");
 
   if (!cfg_.cuda_graph_bs.empty()) {
     MINISGL_CHECK(attn_->supports_cuda_graph(), "attention backend '", cfg_.attn_backend_name,

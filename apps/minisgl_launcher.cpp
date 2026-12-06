@@ -46,7 +46,7 @@ namespace {
 std::string cuda_graph_bs_raw;  // kept as the raw CLI string, forwarded to the scheduler verbatim
 
 struct Args {
-  std::string model_dir, attn_backend = "fa", host = "127.0.0.1", cache_type = "radix";
+  std::string model_dir, attn_backend = "fa", moe_backend = "fused", host = "127.0.0.1", cache_type = "radix";
   int64_t num_tokenizer = 0;  // 0 => share_tokenizer: the single worker acts as both tokenizer and detokenizer
   int64_t num_pages = 4096, max_running_req = 256, page_size = 1, max_prefill_length = 8192;
   int64_t ready_timeout_ms = 30000;
@@ -67,6 +67,7 @@ Args parse_args(int argc, char** argv) {
     };
     if (flag == "--model-dir") a.model_dir = next();
     else if (flag == "--attn-backend") a.attn_backend = next();
+    else if (flag == "--moe-backend") a.moe_backend = next();
     else if (flag == "--num-tokenizer") a.num_tokenizer = std::stoll(next());
     else if (flag == "--num-pages") a.num_pages = std::stoll(next());
     else if (flag == "--max-running-req") a.max_running_req = std::stoll(next());
@@ -193,7 +194,7 @@ int main(int argc, char** argv) {
   // rendezvous address to be identical across the whole group.
   for (int64_t rank = 0; rank < a.tp; ++rank) {
     std::vector<std::string> scheduler_args = {
-        "--model-dir", a.model_dir, "--attn-backend", a.attn_backend, "--listen", backend_addr,
+        "--model-dir", a.model_dir, "--attn-backend", a.attn_backend, "--moe-backend", a.moe_backend, "--listen", backend_addr,
         "--detok-addr", detok_addr, "--num-pages", std::to_string(a.num_pages),
         "--max-running-req", std::to_string(a.max_running_req), "--page-size",
         std::to_string(a.page_size), "--cache-type", a.cache_type, "--max-prefill-length",
