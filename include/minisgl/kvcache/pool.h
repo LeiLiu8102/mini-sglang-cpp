@@ -1,5 +1,8 @@
 #pragma once
 // python/minisgl/kvcache/mha_pool.py (MHAKVCache). Pure GPU storage: [2, L, pages, page_size, kv_heads, hd].
+// `num_kv_heads` here must already be LOCAL (this rank's share, design.md Phase 8's div_even(...,
+// allow_replicate=True) -- callers (Engine) divide it before constructing this, same convention as the TP-aware
+// layers in layers/linear.h.
 #include <ATen/ATen.h>
 
 #include <cstdint>

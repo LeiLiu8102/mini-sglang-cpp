@@ -9,6 +9,7 @@
 #include "minisgl/common/registry.h"
 #include "minisgl/core/context.h"
 #include "minisgl/core/module.h"
+#include "minisgl/dist/tp_info.h"
 #include "minisgl/models/config.h"
 
 namespace minisgl {
@@ -21,10 +22,10 @@ class LLMModel : public Module {
   virtual at::Tensor forward(Context& ctx) = 0;
 };
 
-using ModelFactory = std::function<std::unique_ptr<LLMModel>(const ModelConfig&, at::TensorOptions)>;
+using ModelFactory = std::function<std::unique_ptr<LLMModel>(const ModelConfig&, at::TensorOptions, TpInfo)>;
 struct ModelTag {};
 using ModelRegistry = Registry<ModelFactory, ModelTag>;
 
-std::unique_ptr<LLMModel> create_model(const ModelConfig& cfg, at::TensorOptions opts);
+std::unique_ptr<LLMModel> create_model(const ModelConfig& cfg, at::TensorOptions opts, TpInfo tp = {});
 
 }  // namespace minisgl

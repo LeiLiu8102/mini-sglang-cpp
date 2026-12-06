@@ -14,9 +14,10 @@ namespace {
 
 class Qwen2DecoderLayer : public Module {
  public:
-  Qwen2DecoderLayer(const ModelConfig& cfg, int64_t layer_id, const RotaryEmbedding& rope, at::TensorOptions opts)
-      : self_attn(cfg, layer_id, /*has_attn_bias=*/true, /*has_qk_norm=*/false, rope, opts),
-        mlp(cfg, opts),
+  Qwen2DecoderLayer(const ModelConfig& cfg, int64_t layer_id, const RotaryEmbedding& rope, at::TensorOptions opts,
+                    TpInfo tp)
+      : self_attn(cfg, layer_id, /*has_attn_bias=*/true, /*has_qk_norm=*/false, rope, opts, tp),
+        mlp(cfg, opts, tp),
         input_layernorm(cfg.hidden_size, cfg.rms_norm_eps, opts),
         post_attention_layernorm(cfg.hidden_size, cfg.rms_norm_eps, opts) {
     register_child("self_attn", &self_attn);
@@ -30,7 +31,7 @@ class Qwen2DecoderLayer : public Module {
     std::tie(x, residual) = input_layernorm.forward(std::move(x), std::move(residual));
     x = self_attn.forward(x, positions, ctx);
     std::tie(x, residual) = post_attention_layernorm.forward(std::move(x), std::move(residual));
-    x = mlp.forward(x);
+    x = mlp.forward(x, ctx);
     return {x, residual};
   }
 
@@ -41,19 +42,20 @@ class Qwen2DecoderLayer : public Module {
 
 class Qwen2Model : public Module {
  public:
-  Qwen2Model(const ModelConfig& cfg, at::TensorOptions opts)
-      : embed_tokens(cfg.vocab_size, cfg.hidden_size, opts),
+  Qwen2Model(const ModelConfig& cfg, at::TensorOptions opts, TpInfo tp)
+      : embed_tokens(cfg.vocab_size, cfg.hidden_size, opts, tp),
         rope(cfg.rotary, opts.device()),
         norm(cfg.hidden_size, cfg.rms_norm_eps, opts) {
     layers.reserve(static_cast<size_t>(cfg.num_layers));
-    for (int64_t i = 0; i < cfg.num_layers; ++i) layers.push_back(std::make_unique<Qwen2DecoderLayer>(cfg, i, rope, opts));
+    for (int64_t i = 0; i < cfg.num_layers; ++i)
+      layers.push_back(std::make_unique<Qwen2DecoderLayer>(cfg, i, rope, opts, tp));
     register_child("embed_tokens", &embed_tokens);
     for (size_t i = 0; i < layers.size(); ++i) register_child("layers." + std::to_string(i), layers[i].get());
     register_child("norm", &norm);
   }
 
   at::Tensor forward(const at::Tensor& input_ids, const at::Tensor& positions, Context& ctx) const {
-    at::Tensor x = embed_tokens.forward(input_ids);
+    at::Tensor x = embed_tokens.forward(input_ids, ctx);
     at::Tensor residual;  // undefined: first layer has no residual yet
     for (auto& layer : layers) std::tie(x, residual) = layer->forward(std::move(x), std::move(residual), positions, ctx);
     return norm.forward(x, residual).first;
@@ -67,8 +69,9 @@ class Qwen2Model : public Module {
 
 class Qwen2ForCausalLM final : public LLMModel {
  public:
-  explicit Qwen2ForCausalLM(const ModelConfig& cfg, at::TensorOptions opts)
-      : model(cfg, opts), lm_head(cfg.vocab_size, cfg.hidden_size, cfg.tie_word_embeddings, &model.embed_tokens, opts) {
+  explicit Qwen2ForCausalLM(const ModelConfig& cfg, at::TensorOptions opts, TpInfo tp)
+      : model(cfg, opts, tp),
+        lm_head(cfg.vocab_size, cfg.hidden_size, cfg.tie_word_embeddings, &model.embed_tokens, opts, tp) {
     register_child("model", &model);
     register_child("lm_head", &lm_head);
   }
@@ -76,7 +79,7 @@ class Qwen2ForCausalLM final : public LLMModel {
   at::Tensor forward(Context& ctx) override {
     auto& batch = *ctx.batch;
     auto h = model.forward(batch.input_ids, batch.positions, ctx);
-    return lm_head.forward(h, batch);
+    return lm_head.forward(h, batch, ctx);
   }
 
   Qwen2Model model;
@@ -85,8 +88,9 @@ class Qwen2ForCausalLM final : public LLMModel {
 
 }  // namespace
 
-MINISGL_REGISTER(ModelRegistry, "Qwen2ForCausalLM", ([](const ModelConfig& cfg, at::TensorOptions opts) -> std::unique_ptr<LLMModel> {
-  return std::make_unique<Qwen2ForCausalLM>(cfg, opts);
-}));
+MINISGL_REGISTER(ModelRegistry, "Qwen2ForCausalLM",
+                 ([](const ModelConfig& cfg, at::TensorOptions opts, TpInfo tp) -> std::unique_ptr<LLMModel> {
+                   return std::make_unique<Qwen2ForCausalLM>(cfg, opts, tp);
+                 }));
 
 }  // namespace minisgl

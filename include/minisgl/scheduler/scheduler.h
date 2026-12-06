@@ -29,6 +29,13 @@ class Scheduler {
   }
   void on_abort(int64_t uid) { core_.on_abort(uid); }
 
+  // design.md Phase 8 §6.3: the scheduler executable (apps/minisgl_scheduler.cpp) needs these to implement
+  // the TP-aware message-receive protocol (rank0 PULL+PUB / rank>0 SUB, CpuComm message-count broadcast) --
+  // Scheduler itself stays IPC-agnostic (this file's header comment), it just forwards the Engine's already-
+  // initialized TP handles instead of making the app re-derive or re-init them.
+  CpuComm& cpu_comm() { return engine_.cpu_comm(); }
+  const TpInfo& tp() const { return engine_.tp(); }
+
   bool runnable() const { return core_.runnable(); }
   // overlap_step() has one more reason not to block on new messages than step() does: a previous iteration's
   // GPU work may still be in flight with nothing left to schedule this round (python's overlap_loop:
@@ -50,11 +57,17 @@ class Scheduler {
 
  private:
   void sync_page_table_rows_to_device(const Batch& batch);
+  // design.md §9 Phase 8's debug-mode cross-rank consistency check: every `MINISGL_TP_CHECK_EVERY_N` steps
+  // (env var, default 0 = disabled; see common/env.h), all_reduce-compares every rank's SchedulerCore::
+  // state_hash() and MINISGL_CHECK-aborts the WHOLE process (not just logs) on any divergence. A no-op when
+  // tp().size == 1 (nothing to compare against) regardless of the env var.
+  void maybe_check_tp_state_consistency();
 
   EngineConfig engine_cfg_;
   Engine engine_;
   SchedulerCore core_;
   bool overlap_;
+  int64_t step_count_ = 0;
   // Only set when overlap_ is true: the scheduler's own stream for preparing a batch's metadata, kept
   // separate from engine_.compute_stream() so building round t+1's batch can be enqueued while round t's
   // forward+sample is still running (design.md §4.4's dual-stream plan).

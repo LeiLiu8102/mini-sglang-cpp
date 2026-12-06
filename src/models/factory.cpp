@@ -6,9 +6,9 @@
 
 namespace minisgl {
 
-std::unique_ptr<LLMModel> create_model(const ModelConfig& cfg, at::TensorOptions opts) {
+std::unique_ptr<LLMModel> create_model(const ModelConfig& cfg, at::TensorOptions opts, TpInfo tp) {
   MINISGL_CHECK(cfg.architectures.size() > 0, "config has no architectures[] entry");
-  return ModelRegistry::instance().at(cfg.architectures[0])(cfg, opts);
+  return ModelRegistry::instance().at(cfg.architectures[0])(cfg, opts, tp);
 }
 
 }  // namespace minisgl

@@ -99,4 +99,26 @@ std::vector<Detokenize> SchedulerCore::process_results(const Batch& batch, const
   return reply;
 }
 
+int64_t SchedulerCore::state_hash() const {
+  // FNV-1a over a fixed, deterministically-ORDERED byte stream (never iterate an unordered_* container into a
+  // hash -- that reintroduces exactly the non-determinism §11 risk R3 warns about). `free_slots()` is already
+  // insertion/removal-ordered (a std::deque used as a FIFO); `decode().running()` is already uid-ordered
+  // (managers.h's ByUid comparator) -- both iterate directly, no sort needed here.
+  uint64_t h = 0xcbf29ce484222325ULL;  // FNV-1a offset basis
+  auto mix = [&](uint64_t v) {
+    for (int i = 0; i < 8; ++i) {
+      h ^= (v >> (i * 8)) & 0xff;
+      h *= 0x100000001b3ULL;  // FNV-1a prime
+    }
+  };
+  for (SlotIdx s : cache_.free_slots()) mix(static_cast<uint64_t>(s));
+  mix(0xFFFFFFFFFFFFFFFFULL);  // separator: free_slots_ and running() uids must not collide ambiguously
+  for (const auto& r : decode_.running()) mix(static_cast<uint64_t>(r->uid));
+  mix(0xFFFFFFFFFFFFFFFFULL);
+  const SizeInfo info = cache_.prefix_cache_size_info();
+  mix(static_cast<uint64_t>(info.evictable_size));
+  mix(static_cast<uint64_t>(info.protected_size));
+  return static_cast<int64_t>(h);
+}
+
 }  // namespace minisgl

@@ -9,6 +9,8 @@
 #include <vector>
 
 #include "minisgl/attention/base.h"
+#include "minisgl/dist/distributed.h"
+#include "minisgl/dist/tp_info.h"
 #include "minisgl/sched_core/req.h"
 
 namespace minisgl {
@@ -70,6 +72,11 @@ struct Context {
   AttnBackend* attn_backend = nullptr;
   KVCachePool* kv_cache = nullptr;
   ForwardBatch* batch = nullptr;  // the batch currently being forwarded; null outside forward()
+  // design.md §4.5/Phase 8: TP rank/size and the collective-comm handle, passed explicitly (no global
+  // get_tp_info()/DistributedCommunicator -- see dist/tp_info.h's header comment). `tp_comm` is null iff
+  // tp.size == 1 (TP-aware layers skip all_reduce/all_gather entirely in that case, not just no-op through it).
+  TpInfo tp;
+  DistributedImpl* tp_comm = nullptr;
 };
 
 }  // namespace minisgl

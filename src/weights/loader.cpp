@@ -7,6 +7,7 @@
 #include <regex>
 #include <set>
 
+#include "minisgl/common/div.h"
 #include "minisgl/common/error.h"
 #include "minisgl/core/module.h"
 #include "minisgl/weights/safetensors.h"
@@ -16,6 +17,38 @@ namespace minisgl {
 namespace fs = std::filesystem;
 
 namespace {
+
+// python/minisgl/models/weight.py's _shard_tensor: extracts rank `r`'s (of `n`) shard of a single checkpoint
+// tensor, BEFORE any qkv/gate_up merging. A no-op (returns `value` as-is) when n == 1 or the key matches none
+// of the three sharding rules below (norms, biases that aren't part of a sharded projection, etc.).
+at::Tensor shard_tensor(const std::string& key, const at::Tensor& value, int64_t r, int64_t n, int64_t num_kv_heads) {
+  if (n == 1) return value;
+  auto contains = [&](const char* sub) { return key.find(sub) != std::string::npos; };
+  const bool split_dim0 =
+      contains(".q_proj") || contains(".k_proj") || contains(".v_proj") || contains(".gate_proj") || contains(".up_proj");
+  if (split_dim0) {
+    const bool is_kv_proj = contains(".k_proj") || contains(".v_proj");
+    if (is_kv_proj && num_kv_heads < n) {
+      // KV head REPLICATION (design.md Phase 8's div_even(..., allow_replicate=True)): multiple ranks read
+      // the SAME kv head slice -- head_idx = r * num_kv_heads / n maps consecutive ranks to the same head
+      // whenever n is a multiple of num_kv_heads, matching layers/linear.h's LinearQKVMerged sizing.
+      const int64_t head_dim = value.size(0) / num_kv_heads;
+      const int64_t head_idx = r * num_kv_heads / n;
+      return value.slice(0, head_idx * head_dim, (head_idx + 1) * head_dim).clone();
+    }
+    return value.chunk(n, 0)[r].clone();
+  }
+  const bool split_dim1 = contains(".o_proj") || contains(".down_proj");
+  if (split_dim1) return value.chunk(n, 1)[r].clone();
+  if (contains("lm_head") || contains("embed_tokens")) {
+    const int64_t num_embeddings = value.size(0);
+    const int64_t per_partition = div_ceil(num_embeddings, n);
+    const int64_t start = r * per_partition;
+    const int64_t end = std::min(start + per_partition, num_embeddings);
+    return value.slice(0, start, end).clone();
+  }
+  return value;
+}
 
 at::ScalarType to_at_dtype(StDType d) {
   switch (d) {
@@ -79,7 +112,8 @@ std::vector<fs::path> list_safetensors_files(const std::string& dir) {
 
 }  // namespace
 
-void load_weights_into(Module& model, const ModelConfig& cfg, const std::string& model_dir, at::TensorOptions opts) {
+void load_weights_into(Module& model, const ModelConfig& cfg, const std::string& model_dir, at::TensorOptions opts,
+                       TpInfo tp) {
   // Pass 1: read every file, merge qkv/gate_up groups, land in `out` keyed by the runtime parameter name.
   // The original materialises the same full dict at the Engine level (a dict comprehension over the generator),
   // so this does not exceed its peak memory.
@@ -94,7 +128,7 @@ void load_weights_into(Module& model, const ModelConfig& cfg, const std::string&
       const std::string kLangPrefix = "language_model.";
       if (starts_with(name, kLangPrefix)) name = name.substr(kLangPrefix.size());
 
-      at::Tensor tensor = read_cpu_tensor(st, info);  // TP=1: no sharding (design.md defers TP to Phase 8)
+      at::Tensor tensor = shard_tensor(name, read_cpu_tensor(st, info), tp.rank, tp.size, cfg.num_kv_heads);
 
       std::string final_name;
       at::Tensor final_tensor;

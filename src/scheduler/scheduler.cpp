@@ -5,6 +5,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <c10/cuda/CUDAStream.h>
 
+#include "minisgl/common/env.h"
+
 namespace minisgl {
 
 namespace {
@@ -31,7 +33,7 @@ SchedConfig resolve_max_seq_len(SchedConfig cfg, const Engine& engine) {
 Scheduler::Scheduler(EngineConfig engine_cfg, SchedConfig sched_cfg, bool overlap)
     : engine_cfg_(engine_cfg), engine_(engine_cfg_), core_(resolve_max_seq_len(sched_cfg, engine_)), overlap_(overlap) {
   if (overlap_) {
-    meta_stream_ = c10::cuda::getStreamFromPool(/*isHighPriority=*/false, engine_cfg_.device.index());
+    meta_stream_ = c10::cuda::getStreamFromPool(/*isHighPriority=*/false, engine_.device().index());
     // python's Scheduler.__init__: `torch.cuda.set_stream(self.stream)` -- makes this the ambient stream for
     // every tensor this thread builds for the rest of its life (design.md §4.4's meta_stream_), so
     // overlap_step()'s batch-building code below needs no explicit guard of its own.
@@ -52,7 +54,7 @@ void Scheduler::sync_page_table_rows_to_device(const Batch& batch) {
     const int64_t n = req->device_len;
     if (n == 0) continue;
     std::vector<int32_t> row(pt.row(req->table_idx), pt.row(req->table_idx) + n);
-    device_pt.index_put_({req->table_idx, at::indexing::Slice(0, n)}, to_device_i32(row, engine_cfg_.device));
+    device_pt.index_put_({req->table_idx, at::indexing::Slice(0, n)}, to_device_i32(row, engine_.device()));
   }
 }
 
@@ -89,9 +91,9 @@ std::vector<Detokenize> Scheduler::step() {
       out_loc_vec.push_back(pt.at(req->table_idx, p));
     }
   }
-  fb.positions = to_device_i32(pos_vec, engine_cfg_.device);
-  fb.input_ids = to_device_i32(ext_ids, engine_cfg_.device);
-  fb.out_loc = at::tensor(out_loc_vec, at::TensorOptions().dtype(at::kLong)).to(engine_cfg_.device);
+  fb.positions = to_device_i32(pos_vec, engine_.device());
+  fb.input_ids = to_device_i32(ext_ids, engine_.device());
+  fb.out_loc = at::tensor(out_loc_vec, at::TensorOptions().dtype(at::kLong)).to(engine_.device());
 
   at::Tensor next_tokens_cpu = engine_.forward_and_sample(fb);
   core_.complete_batch(*batch);
@@ -101,7 +103,33 @@ std::vector<Detokenize> Scheduler::step() {
   const int32_t* tok = next_tokens_cpu.data_ptr<int32_t>();
   for (size_t i = 0; i < batch->reqs.size(); ++i) sampled.push_back({batch->reqs[i]->uid, static_cast<TokenId>(tok[i])});
 
-  return core_.process_results(*batch, sampled);
+  std::vector<Detokenize> reply = core_.process_results(*batch, sampled);
+  maybe_check_tp_state_consistency();
+  return reply;
+}
+
+// design.md §9 Phase 8: opt-in (env var, default off -- an all_reduce every step has a real cost, see §6.3's
+// TCPStore-barrier latency note) cross-rank check that every TP rank's scheduling state is IDENTICAL. Mismatch
+// means some step along the way broke the "every rank makes the same decision from the same inputs" invariant
+// (design.md §1.2/§8.3) -- there is no way to recover a desynced TP group, so this aborts the WHOLE process
+// (MINISGL_CHECK) rather than logging and continuing: a silent divergence here would otherwise surface much
+// later as a hang or wrong output, far from its actual cause.
+void Scheduler::maybe_check_tp_state_consistency() {
+  if (engine_.tp().size == 1) return;
+  const int64_t every_n = env::get_int("TP_CHECK_EVERY_N", 0);
+  if (every_n <= 0) return;
+  if (++step_count_ % every_n != 0) return;
+
+  const int64_t local_hash = core_.state_hash();
+  // all_reduce_min_i64 is the only cross-rank primitive CpuComm exposes (design.md §6.3's CpuComm interface);
+  // reused here as an equality check rather than adding a dedicated "gather and compare" primitive: every
+  // rank already has `local_hash`, so MIN(local_hash) == local_hash on every rank iff all ranks agree. (A
+  // CpuComm "equal" primitive would be clearer but is not part of the agreed interface from §6.3 -- see
+  // docs/design.md's Phase 8 completion note.)
+  const int64_t min_hash = engine_.cpu_comm().all_reduce_min_i64(local_hash);
+  MINISGL_CHECK(min_hash == local_hash, "TP state hash mismatch at step ", step_count_, ": rank ", engine_.tp().rank,
+                " has ", local_hash, ", group min is ", min_hash,
+                " -- scheduling has desynced across TP ranks (design.md §11 risk R3)");
 }
 
 namespace {
@@ -156,10 +184,10 @@ std::vector<Detokenize> Scheduler::overlap_step() {
       // it there (on the compute stream, ordered after last round's write by program order on that one
       // stream) instead of waiting for last round's copy_done and going through the host (design.md §6.3).
       DecodeIndices idx = build_decode_indices(fb.padded_reqs, pt, engine_.dummy_out_loc());
-      fb.positions = to_device_i32(idx.pos_vec, engine_cfg_.device);
-      fb.out_loc = to_device_i64(idx.out_loc_vec, engine_cfg_.device);
-      fb.gather_rows = to_device_i64(idx.gather_rows_vec, engine_cfg_.device);
-      fb.gather_cols = to_device_i64(idx.gather_cols_vec, engine_cfg_.device);
+      fb.positions = to_device_i32(idx.pos_vec, engine_.device());
+      fb.out_loc = to_device_i64(idx.out_loc_vec, engine_.device());
+      fb.gather_rows = to_device_i64(idx.gather_rows_vec, engine_.device());
+      fb.gather_cols = to_device_i64(idx.gather_cols_vec, engine_.device());
     } else {
       // Prefill tokens are already fully known on the host the moment a UserMsg arrives -- nothing here
       // depends on a value a previous GPU step produced, so there is no sync point to remove and no reason
@@ -179,9 +207,9 @@ std::vector<Detokenize> Scheduler::overlap_step() {
           out_loc_vec.push_back(pt.at(req->table_idx, p));
         }
       }
-      fb.positions = to_device_i32(pos_vec, engine_cfg_.device);
-      fb.input_ids = to_device_i32(ext_ids, engine_cfg_.device);
-      fb.out_loc = to_device_i64(out_loc_vec, engine_cfg_.device);
+      fb.positions = to_device_i32(pos_vec, engine_.device());
+      fb.input_ids = to_device_i32(ext_ids, engine_.device());
+      fb.out_loc = to_device_i64(out_loc_vec, engine_.device());
     }
 
     // engine_stream.wait_stream(meta_stream_) (design.md §4.4): everything fb holds was just built on
@@ -218,6 +246,7 @@ std::vector<Detokenize> Scheduler::overlap_step() {
   // compute stream needed to read from them was enqueued before this point, and this function's caller
   // cannot invoke overlap_step() again (enqueuing more compute-stream work) until this call returns.
   pending_overlap_ = std::move(launched);
+  maybe_check_tp_state_consistency();
   return reply;
 }
 

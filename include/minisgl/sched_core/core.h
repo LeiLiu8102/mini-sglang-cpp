@@ -65,6 +65,17 @@ class SchedulerCore {
   bool idle() const { return !runnable(); }  // plus "no result in flight", which the caller tracks
   void check_integrity() const { cache_.check_integrity(); }
 
+  // design.md §9 Phase 8's "4 个 rank 的 radix/free_slots 状态在每步一致" debug check: a deterministic digest
+  // of everything that TP ranks must compute IDENTICALLY if scheduling truly is deterministic (design.md §1.2)
+  // -- free KV slots, which requests are currently decoding (by uid, not pointer), and the prefix cache's
+  // evictable/protected sizes. NOT a full state dump (the page table contents themselves, or exact radix tree
+  // shape, would also work but cost far more to hash every step); this is sized to catch the failure mode
+  // §11 risk R3 describes (`unordered_map` iteration, pointer comparison, wall-clock -- any of which would
+  // make free_slots_ or decode_'s running set diverge in ORDER or CONTENTS between ranks) without becoming a
+  // bottleneck itself. Has no meaning in isolation; only comparing it ACROSS ranks (Scheduler's job, since
+  // only Scheduler has the CpuComm) is useful -- see scheduler.cpp's check_tp_state_consistency.
+  int64_t state_hash() const;
+
   CacheManager& cache() { return cache_; }
   const CacheManager& cache() const { return cache_; }
   TableManager& table() { return table_; }

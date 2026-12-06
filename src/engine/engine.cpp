@@ -1,11 +1,14 @@
 #include "minisgl/engine/engine.h"
 
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAFunctions.h>
 
 #include <algorithm>
 #include <cmath>
 
 #include "minisgl/common/check.h"
+#include "minisgl/common/div.h"
+#include "minisgl/dist/memory.h"
 #include "minisgl/weights/loader.h"
 
 namespace minisgl {
@@ -21,12 +24,39 @@ at::Tensor to_device_i64(const std::vector<int64_t>& v, at::Device device) {
   std::copy(v.begin(), v.end(), host.data_ptr<int64_t>());
   return host.to(device, /*non_blocking=*/true);
 }
+
+// design.md Phase 8 / python's `self.device = torch.device(f"cuda:{tp_info.rank}")`: in a TP deployment each
+// rank owns exactly one GPU, indexed by its own rank -- NOT whatever EngineConfig::device happened to default
+// to. TP=1 keeps cfg.device as given (every prior phase's behavior, e.g. tests picking a non-zero GPU).
+at::Device resolve_device(const EngineConfig& cfg) {
+  return cfg.tp.size > 1 ? at::Device(at::kCUDA, static_cast<c10::DeviceIndex>(cfg.tp.rank)) : cfg.device;
+}
 }  // namespace
 
-Engine::Engine(const EngineConfig& cfg) : cfg_(cfg), stream_(c10::cuda::getStreamFromPool(false, cfg.device.index())) {
+Engine::Engine(const EngineConfig& cfg)
+    : cfg_(cfg),
+      stream_([&] {
+        cfg_.device = resolve_device(cfg);
+        c10::cuda::set_device(cfg_.device.index());
+        return c10::cuda::getStreamFromPool(false, cfg_.device.index());
+      }()) {
   MINISGL_CHECK(cfg_.num_pages > 1, "Engine: num_pages must be > 1, got ", cfg_.num_pages);
   model_cfg_ = ModelConfig::from_file(cfg_.model_dir + "/config.json");
   max_seq_len_ = std::min(model_cfg_.rotary.max_position, cfg_.num_pages * cfg_.page_size);
+
+  // design.md Phase 8: one TCPStore per process group, shared by the NCCL process group (tp_comm) and CpuComm
+  // (the scheduler's message-count broadcast, §6.3) -- see dist/init.h's header comment for why this is a
+  // single call instead of two separate setups. Blocks until every rank has connected (python's
+  // init_process_group rendezvous barrier).
+  dist_ = init_distributed(cfg_.tp.rank, cfg_.tp.size, cfg_.dist_host, cfg_.dist_port);
+
+  // python's Engine.__init__ calls _sync_get_memory right after _init_communication, purely to log
+  // "free memory before loading model" and as a cross-rank sanity check before doing anything size-dependent
+  // -- num_pages is a required, already-fixed EngineConfig field here (design.md Phase 5 never replicated the
+  // free-memory-probe path that would have NEEDED this number), so the only thing this call does for us is
+  // the acceptance-criteria-relevant part: catch an imbalanced TP deployment (§11 risk table, Phase 8 bullet)
+  // before any GPU allocation below could silently diverge between ranks.
+  if (cfg_.tp.size > 1) sync_min_max_free_memory(*dist_.cpu_comm);
 
   const int64_t aligned_max_seq_len = align_up_32(max_seq_len_);
   // +1 row for the dummy request CUDA graph padding reads from (design.md Phase 7; harmless when graphs are
@@ -40,18 +70,23 @@ Engine::Engine(const EngineConfig& cfg) : cfg_(cfg), stream_(c10::cuda::getStrea
 
   // +1 page reserved for the CUDA-graph dummy request (design.md Phase 7; harmless overhead when graphs are
   // disabled -- python's Engine.__init__ allocates this unconditionally too, "num_pages=self.num_pages + 1").
-  kv_ = std::make_unique<KVCachePool>(model_cfg_.num_kv_heads, model_cfg_.num_layers, model_cfg_.head_dim,
+  // num_kv_heads is divided by tp.size (allow_replicate=True, design.md Phase 8) -- every rank's local KV pool
+  // only ever stores the heads THAT rank's attention actually computes.
+  const int64_t local_kv_heads = div_even(model_cfg_.num_kv_heads, cfg_.tp.size, /*allow_replicate=*/true);
+  kv_ = std::make_unique<KVCachePool>(local_kv_heads, model_cfg_.num_layers, model_cfg_.head_dim,
                                        cfg_.num_pages + 1, cfg_.page_size, cfg_.dtype, cfg_.device);
   attn_ = create_attention_backend(cfg_.attn_backend_name, *kv_, cfg_.page_size,
                                     std::pow(static_cast<double>(model_cfg_.head_dim), -0.5), &page_table_tokens_);
 
   at::TensorOptions model_opts = at::TensorOptions().dtype(cfg_.dtype).device(cfg_.device);
-  model_ = create_model(model_cfg_, model_opts);
-  load_weights_into(*model_, model_cfg_, cfg_.model_dir, model_opts);
+  model_ = create_model(model_cfg_, model_opts, cfg_.tp);
+  load_weights_into(*model_, model_cfg_, cfg_.model_dir, model_opts, cfg_.tp);
 
   ctx_.page_size = cfg_.page_size;
   ctx_.attn_backend = attn_.get();
   ctx_.kv_cache = kv_.get();
+  ctx_.tp = cfg_.tp;
+  ctx_.tp_comm = dist_.nccl.get();
 
   if (!cfg_.cuda_graph_bs.empty()) {
     MINISGL_CHECK(attn_->supports_cuda_graph(), "attention backend '", cfg_.attn_backend_name,

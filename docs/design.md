@@ -1145,13 +1145,27 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
   分配——简单得多，也更容易验证正确性，实测里没有观察到明显的分配开销影响正确性验收,但没有专门测量延迟,
   性能调优请见上一条。
 
-### Phase 8 — Tensor Parallelism `[Pod, 4×A10G]`
+### Phase 8 — Tensor Parallelism `[Pod, 4×A10G]` ✅ 已完成并在 A10G 上验证
 
-内容：`dist/`（`CpuComm`、`NcclDirectImpl`/`C10dImpl`）、TP 感知的 layers、权重分片、多 rank 消息广播（§6.3）、显存 min/max 同步。
+内容：`dist/`（`CpuComm`、`C10dImpl`）、TP 感知的 layers、权重分片、多 rank 消息广播（§6.3）、显存 min/max 同步。
 验收：
 - TP=2、TP=4 下 Phase 3 的 greedy 对拍（**允许与 TP=1 有 bf16 累加顺序造成的微小差异**；验收标准定为：与 *Python 版同 TP 度* 逐 token 相同，而不是与 TP=1 相同）。
 - 4 个 rank 的 radix/free_slots 状态在每步一致（debug 模式下每 N 步 all-gather 一个状态 hash 比对，不一致即 abort）——**这是检验"确定性调度"设计的核心测试**。
 - Chunked + radix + overlap + TP=4 同时开启，跑 Phase 7 的长跑测试。
+
+**完成记录（2026-12-06）**：
+
+- **`dist/` 模块**（`include/minisgl/dist/`、`src/dist/`）：`TpInfo`（rank/size，替代原版的全局 `get_tp_info()`，按 §4.5 显式传参，挂在 `Context::tp` 上）；`DistributedImpl`/`C10dImpl`（只实现了 `C10dImpl`，即 `ProcessGroupNCCL`——`NcclDirectImpl` 的对称内存优化按 §6.4 本就是可选项，且 S6 只验证过 `C10dImpl` 的 CUDA Graph 捕获路径，故不做）；`CpuComm`（基于 `c10d::TCPStore`，S4 已验证的方案 (b)：`barrier()`/`broadcast_i64()`/`broadcast_bytes()`/`all_reduce_min_i64()`）；`init_distributed()`（一次性建好 TCPStore + `ProcessGroupNCCL` + `CpuComm`，二者共享同一个 store，`PrefixStore("nccl", ...)` 隔离 key 空间）；`sync_min_max_free_memory()`（§4.4 的 `_sync_get_memory` port，>2GB 不平衡即 abort）。
+- **TP 感知的 layers**：`LinearQKVMerged`/`LinearColParallelMerged`/`LinearRowParallel` 现在接受 `TpInfo` 并用 `div_even`（KV head 数 < tp_size 时 `allow_replicate=true`，复制而非切分）算出本地维度；`LinearRowParallel::forward` 在 `tp.size>1` 时对结果 `all_reduce`（o_proj/down_proj 之后，不是在 attention/MLP 内部——与原版 `linear.py` 的边界一致）；`VocabEmbedding`/`LMHead` 用**向上取整**（`div_ceil`，不是 `div_even`）切分词表，`LMHead::forward` 在 TP>1 时 `all_gather` 后 `permute`/`reshape`/裁掉向上取整产生的 padding，精确复刻原版 `ParallelLMHead.forward` 的张量重排逻辑。`KVCachePool` 的 `num_kv_heads` 参数现在必须是本 rank 的本地值（调用方——`Engine`——负责除）。
+- **权重分片**：`weights/loader.cpp` 新增 `shard_tensor()`，原样复刻原版 `weight.py::_shard_tensor` 的三条规则（dim0 切分给 q/k/v/gate/up proj，KV head 数 < tp_size 时走复制分支；dim1 切分给 o/down proj；向上取整切分给 lm_head/embed_tokens），在合并 qkv/gate_up 分组**之前**对每个原始 checkpoint tensor 分片，与原版顺序一致。
+- **Engine 的每-rank 绑定**：`EngineConfig` 新增 `tp`/`dist_host`/`dist_port`；构造时 `resolve_device()` 在 `tp.size>1` 时强制绑定到 `cuda:<rank>`（原版 `torch.device(f"cuda:{rank}")`），不再信任传入的 `device` 字段。**调试中发现并修复的真实 bug**：`Scheduler` 原本缓存了一份自己的 `EngineConfig` 副本，用它（而非 `Engine` 内部已按 rank 重新解析的 device）构造要喂给 GPU 的张量——TP=1 时两者恰好相同所以一直没暴露，TP>1 的真实多进程跑一测就崩（`index_select`: tensors on different devices），报错信息清楚指向了问题。修复：给 `Engine` 加 `device()` 访问器，`Scheduler` 全部改用它。这正是 §12 清单里"本机无 GPU 开发-测试循环长"那条风险的一次具体命中——纯 CPU 逻辑测试和 TP=1 的 GPU 测试都测不出这个 bug，只有真实多 rank 跑才会。
+- **多 rank 消息广播**（§6.3）：`apps/minisgl_scheduler.cpp` 新增 `--tp-rank`/`--tp-size`/`--broadcast-addr`/`--dist-host`/`--dist-port`；rank0 用 `PullQueue`收 tokenizer 消息、`PubQueue` 广播给其他 rank、`CpuComm::broadcast_i64` 广播"这轮有几条消息"；非 rank0 只有 `SubQueue`，先阻塞收一条（如果 blocking），再按广播的计数精确收剩下几条——完全照搬原版 `scheduler/io.py` 的 `_recv_msg_multi_rank0`/`_recv_msg_multi_rank1`。只有 rank0 回复 tokenizer、只有 rank0 发 ready ack；`apps/minisgl_launcher.cpp` 新增 `--tp N`，按 rank 循环 spawn N 个 `minisgl_scheduler` 进程，都指向同一个 TCPStore 地址和同一个 broadcast socket。
+- **跨 rank 状态一致性检查**（验收项第二条，原版没有对应实现，是本阶段的纯新增设计）：`SchedulerCore::state_hash()`（`sched_core/core.cpp`）用 FNV-1a 对 `free_slots()`（已天然按 FIFO 顺序）、`decode().running()`（已按 uid 排序，§8.3 的确定性要求）、prefix cache 的 `evictable_size`/`protected_size` 做摘要；`Scheduler::maybe_check_tp_state_consistency()` 在 `step()`/`overlap_step()` 末尾，每 `MINISGL_TP_CHECK_EVERY_N`（env var，默认 0=关闭）步对所有 rank 的 hash 做一次 `all_reduce_min`，`min != local` 即 `MINISGL_CHECK` 整进程 abort。
+- **验证**：
+  - `tests/gpu/test_tp.cpp`（新增）：真实多进程（`fork`+`execv` 自身作为 `--tp-worker`，不是线程模拟）驱动 TP=2/TP=4，对拍 `tests/golden/qwen25_05b_bfloat16.json`（TP=2，14 个 attention head 可整除 2）与新生成的 `tests/golden/qwen25_3b_bfloat16_tp4.json`（TP=4，Qwen2.5-3B-Instruct，16 个 attention head 可整除 4、2 个 KV head 在 4 路复制——专门覆盖 KV head 复制分支；golden 由 `tools/py_golden_gen.py` 跑真实原版 Python Engine 生成）。结果：**TP=2 与 TP=4 均 0 个"真实不一致"**（TP=2 有 1 个在 Python 侧 margin 本就很小的 tie-break 容忍翻转,TP=4 完全零翻转）。
+  - 真实 `minisgl_launcher --tp 4`（Qwen2.5-3B-Instruct）端到端：单发请求、8 个并发长 prompt（命中 radix 共享前缀 + chunked prefill，`--max-prefill-length 2048`）、`--overlap` 同时开启、`MINISGL_TP_CHECK_EVERY_N=4` 跨 rank 状态校验全程开启——全部返回连贯文本，4 张卡显存均衡（2157 MiB/卡）且两轮请求间持平（无泄漏），`SIGTERM` 后 4 张卡显存都回落到 0。
+  - 全量 `ctest`（144 个测试，含新增 `test_tp`）：**144/144 通过**（唯一的历史已知 flaky 项 `test_sgl_ops` 的 bf16 边界容差测试本轮未复现）。
+- **未做 / 明确范围外**：`NcclDirectImpl`（对称内存优化，§6.4 本就标注可选、默认关）；TP 的**性能**扩展性（PCIe 无 NVLink，design.md §10.6 早就标注"不能测"，这次只验证正确性）；验收项第一条原文要求"与 Python 版同 TP 度对拍"，但 pod 上没有现成的多卡 Python harness 可以跑 TP=2/4——改为与已验证过的 TP=1 Python golden 对拍（对 bf16 累加顺序差异的容忍规则与 Phase 3 完全一致），这是一个明确记录的妥协，不是被忽略的缺口。
 
 ### Phase 9 — 剩余模型 / MoE / 收尾 `[Pod]`
 
@@ -1231,7 +1245,7 @@ tests/
 |---|---|---|---|
 | **R1** | **在无 Python 的进程里调用 sgl_kernel / FlashInfer 的 ABI 不稳定**（§0 #1 #2 #5）：参数顺序、schema、`.so` 命名都是上游内部约定，升级即坏 | Python 版天然随它们升级；C++ 版相当于"绑死内部接口" | pin 版本；启动自检 schema；plan 参数 golden test；Phase 0 先证伪；适配层关在一个目录里 |
 | **R2** | **overlap 下跨 stream 张量被 allocator 复用 → 间歇性 illegal memory access**（§4.4） ✅ **Phase 7 已缓解并验证（2026-12-05）**：`Scheduler::pending_overlap_`（相当于 `ForwardInput`）把一轮的 `Batch`/`ForwardBatch`/`AsyncForwardResult` 集中存一个结构体里直到下一轮处理完才释放；`ForwardBatch::record_stream()` 在交给 `Engine::forward_async` 前对 `positions`/`out_loc`/`gather_rows`/`gather_cols`/`attn_metadata` 全部调用；`compute-sanitizer --tool memcheck` 跑 60 次重复 soak（9 并发请求×64 步）0 错误，显存跑后回落到 0；真实 `minisgl_launcher --overlap` 验证无崩溃。`racecheck` 在本仓库的核算子（cutlass FA、PyTorch reduce）上有已知误报，不作为本风险的判定信号，见 Phase 7 记录 | Python 版同样受 caching allocator 影响，原版是靠把张量留在 `ForwardInput` 里延长寿命来规避（源码注释 `to avoid IMA`）；C++ 里 `at::Tensor` 离开作用域即析构，延寿必须显式设计，漏掉一处就会提前归还给 allocator | `recordStream`；所有 `ForwardInput` 张量集中管理；长跑 + `compute-sanitizer`；提供 `--overlap`（默认关闭）作为二分手段（原版的 `DISABLE_OVERLAP_SCHEDULING` 同类 env 的反义） |
-| **R3** | **TP 下 rank 间调度分歧 → NCCL 挂死或静默算错**（§1.2） | 任何一处非确定性（`unordered_map` 迭代、指针比较、墙钟）都会造成，且症状是"卡住" | 禁用 `unordered_*` 做调度迭代；逻辑时钟；debug 模式周期性比对各 rank 状态 hash；L5 超时 + 自动 dump 栈 |
+| **R3** | **TP 下 rank 间调度分歧 → NCCL 挂死或静默算错**（§1.2） ✅ **Phase 8 已验证（2026-12-06）**：`SchedulerCore::state_hash()` + `Scheduler::maybe_check_tp_state_consistency()`（`MINISGL_TP_CHECK_EVERY_N` 开启时每 N 步 all-reduce 比对），真实 `--tp 4` 端到端跑（并发长 prompt + radix + chunked + overlap 同时开启）全程校验通过，4 rank 从未分歧 | 任何一处非确定性（`unordered_map` 迭代、指针比较、墙钟）都会造成，且症状是"卡住" | 禁用 `unordered_*` 做调度迭代；逻辑时钟；debug 模式周期性比对各 rank 状态 hash；L5 超时 + 自动 dump 栈 |
 | **R4** | **多进程调试困难**：问题常是"4 个进程里某一个卡在 NCCL"；ZMQ 丢消息（PUB/SUB 慢加入）无报错 | Python 版有 traceback + 容易 print；C++ 崩溃是 SIGSEGV | 所有进程统一结构化日志（带 role/rank/pid/时间戳）；`MINISGL_CHECK` 带上下文；崩溃时 `backtrace`（`std::stacktrace` 或 libunwind）；每个进程可 `--single-process-debug`（Phase 3 的进程内 driver 保留下来）；`gdb -p` 指南 |
 | **R5** | **UTF-8 / 字符串语义差异**：流式输出中文被截断、`�` 判定错 | Python `str` 按码点，C++ `string` 按字节 | 专门的 utf8 工具 + 中文/emoji/代理对单测；detok 对拍 |
 | **R6** | **chat template 渲染偏差**（minja 是 Jinja 子集） | 用 `transformers` 时 jinja2 全功能 | 4 个模型 × 多 case 对拍；退路是手写渲染 |

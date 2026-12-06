@@ -15,6 +15,9 @@
 
 #include "minisgl/attention/base.h"
 #include "minisgl/core/context.h"
+#include "minisgl/dist/cpu_comm.h"
+#include "minisgl/dist/init.h"
+#include "minisgl/dist/tp_info.h"
 #include "minisgl/engine/graph.h"
 #include "minisgl/engine/sample.h"
 #include "minisgl/kvcache/pool.h"
@@ -31,10 +34,17 @@ struct EngineConfig {
   int64_t page_size = 1;
   int64_t num_pages = 0;        // required: Phase 5 does not replicate _determine_num_pages's free-memory probe
   at::ScalarType dtype = at::kBFloat16;
+  // Ignored when tp.size > 1 or tp.rank != 0: Engine always binds to cuda:<tp.rank> then (design.md Phase 8,
+  // python's `torch.device(f"cuda:{rank}")`), matching the single-process-per-rank deployment model.
   at::Device device{at::kCUDA, 0};
   // Decode-batch sizes to capture a CUDA graph for (design.md Phase 7). Empty (the default) disables graphs
   // entirely -- no auto bs selection, see graph.h's header comment.
   std::vector<int64_t> cuda_graph_bs;
+
+  // --- Tensor parallelism (design.md Phase 8) ---
+  TpInfo tp;                            // size == 1 (the default) is the single-GPU path from every prior phase
+  std::string dist_host = "127.0.0.1";  // TCPStore rendezvous address -- every rank in the group must agree
+  uint16_t dist_port = 29500;           // on BOTH of these (design.md §6.4: python's distributed_addr property)
 };
 
 // Mirrors python Engine's division of labor with the scheduler: Engine owns GPU state and runs ONE forward
@@ -48,6 +58,10 @@ class Engine {
   const ModelConfig& model_config() const { return model_cfg_; }
   int64_t max_seq_len() const { return max_seq_len_; }
   int64_t num_pages() const { return cfg_.num_pages; }
+  // The device THIS Engine actually ended up on -- design.md Phase 8: in a TP deployment this is cuda:<rank>,
+  // not necessarily EngineConfig::device as originally passed in (see engine.cpp's resolve_device). Callers
+  // that build tensors to hand to this Engine (Scheduler) must read this, not their own EngineConfig copy.
+  at::Device device() const { return cfg_.device; }
   at::Tensor& page_table_tokens() { return page_table_tokens_; }  // [max_running_req+1, max_seq_len] int32, device
   at::cuda::CUDAStream stream() const { return stream_; }
   bool cuda_graph_enabled() const { return !cfg_.cuda_graph_bs.empty(); }
@@ -108,9 +122,15 @@ class Engine {
   // build its OWN "meta" stream and `wait_stream`/`record_event` against this one (design.md §4.4/§6.3).
   at::cuda::CUDAStream compute_stream() const { return stream_; }
 
+  // design.md Phase 8: the scheduler's message-broadcast/barrier logic (§6.3) needs the SAME CpuComm the
+  // Engine already stood up (one TCPStore per process group, not two) -- exposed so Scheduler doesn't have to
+  // duplicate init_distributed() or own a second connection to the same store.
+  CpuComm& cpu_comm() { return *dist_.cpu_comm; }
+  const TpInfo& tp() const { return cfg_.tp; }
+
   // Destroys the CUDA graphs. Idempotent; safe to call before ~Engine (design.md §4.4: CUDA Graph must be
-  // destroyed before any NCCL communicator -- not applicable yet since Phase 8 hasn't landed, but the hook
-  // exists now so that ordering constraint has somewhere to go).
+  // destroyed before any NCCL communicator -- member declaration order below enforces this: dist_ is
+  // declared before graph_runner_, so it is destroyed AFTER it).
   void shutdown();
 
  private:
@@ -120,6 +140,10 @@ class Engine {
   at::cuda::CUDAStream stream_;
   at::Tensor page_table_tokens_;
   at::Tensor token_pool_gpu_;  // [max_running_req+1, max_seq_len] int32, device; overlap scheduling only
+  // Declared before kv_/attn_/model_/graph_runner_ so it OUTLIVES every one of them (reverse-declaration-order
+  // destruction): design.md §4.4's "CUDA Graph destroyed before NCCL communicator" rule, generalized to every
+  // GPU resource that might still be using the process group at teardown time.
+  DistributedHandles dist_;
   std::unique_ptr<KVCachePool> kv_;
   std::unique_ptr<AttnBackend> attn_;
   std::unique_ptr<LLMModel> model_;

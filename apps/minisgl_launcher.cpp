@@ -16,6 +16,12 @@
 //                           [--max-running-req N] [--page-size N] [--cache-type radix|naive]
 //                           [--max-prefill-length N] [--cuda-graph-bs N,N,...] [--overlap]
 //                           [--ready-timeout-ms N] [--host HOST] [--port N] [--io-threads N]
+//                           [--tp N] [--dist-port N]
+//
+// --tp N (design.md Phase 8): spawns N minisgl_scheduler processes, rank 0..N-1, all sharing one TCPStore
+// rendezvous (127.0.0.1:--dist-port) and one PUB/SUB broadcast socket (rank0 PUBs, every other rank SUBs,
+// design.md §6.3). Only rank0 talks to the tokenizer/detokenizer and only rank0 sends a ready ack -- the
+// launcher's N+2 expected-acks count (§6.2) therefore stays num_tokenizer+2 regardless of --tp, same as TP=1.
 #include <drogon/drogon.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
@@ -47,6 +53,8 @@ struct Args {
   uint16_t port = 1919;
   size_t io_threads = 4;
   bool overlap = false;
+  int64_t tp = 1;               // design.md Phase 8
+  uint16_t dist_port = 29500;
 };
 
 Args parse_args(int argc, char** argv) {
@@ -71,15 +79,18 @@ Args parse_args(int argc, char** argv) {
     else if (flag == "--host") a.host = next();
     else if (flag == "--port") a.port = static_cast<uint16_t>(std::stoi(next()));
     else if (flag == "--io-threads") a.io_threads = static_cast<size_t>(std::stoul(next()));
+    else if (flag == "--tp") a.tp = std::stoll(next());
+    else if (flag == "--dist-port") a.dist_port = static_cast<uint16_t>(std::stoi(next()));
     else { std::fprintf(stderr, "unknown flag %s\n", flag.c_str()); std::exit(2); }
   }
   if (a.model_dir.empty()) {
     std::fprintf(stderr, "usage: minisgl_launcher --model-dir DIR [--attn-backend NAME] [--num-tokenizer N] "
                           "[--num-pages N] [--max-running-req N] [--page-size N] [--cache-type radix|naive] "
                           "[--max-prefill-length N] [--cuda-graph-bs N,N,...] [--overlap] [--ready-timeout-ms N] "
-                          "[--host HOST] [--port N] [--io-threads N]\n");
+                          "[--host HOST] [--port N] [--io-threads N] [--tp N] [--dist-port N]\n");
     std::exit(2);
   }
+  if (a.tp < 1) { std::fprintf(stderr, "--tp must be >= 1\n"); std::exit(2); }
   return a;
 }
 
@@ -118,7 +129,7 @@ void kill_all(const std::vector<Child>& children, int sig) {
 // launcher ITSELF will still leave these behind (no handler runs), which design.md §10 accepts as a known gap
 // mitigated by "clean stale same-prefix files at next startup", not attempted here.
 void cleanup_sockets(const std::string& dir) {
-  for (const char* name : {"ready", "backend", "detok", "tok", "frontend"}) unlink((dir + "/" + name).c_str());
+  for (const char* name : {"ready", "backend", "detok", "tok", "frontend", "broadcast"}) unlink((dir + "/" + name).c_str());
   rmdir(dir.c_str());
 }
 
@@ -172,18 +183,28 @@ int main(int argc, char** argv) {
   const std::string scheduler_exe = sibling_exe("minisgl_scheduler");
   const std::string tokenizer_exe = sibling_exe("minisgl_tokenizer");
   const std::string frontend_addr = std::string("ipc://") + dir + "/frontend";
-
-  std::vector<std::string> scheduler_args = {
-      "--model-dir", a.model_dir, "--attn-backend", a.attn_backend, "--listen", backend_addr,
-      "--detok-addr", detok_addr, "--num-pages", std::to_string(a.num_pages),
-      "--max-running-req", std::to_string(a.max_running_req), "--page-size",
-      std::to_string(a.page_size), "--cache-type", a.cache_type, "--max-prefill-length",
-      std::to_string(a.max_prefill_length), "--ready-addr", ready_addr};
-  if (!cuda_graph_bs_raw.empty()) { scheduler_args.push_back("--cuda-graph-bs"); scheduler_args.push_back(cuda_graph_bs_raw); }
-  if (a.overlap) scheduler_args.push_back("--overlap");
+  const std::string broadcast_addr = std::string("ipc://") + dir + "/broadcast";  // design.md Phase 8 §6.3
 
   std::vector<Child> children;
-  children.push_back({spawn(scheduler_exe, scheduler_args), "scheduler"});
+  // One minisgl_scheduler process per TP rank (python's launch.py: `for i in range(world_size)`, mp.Process
+  // per rank). Every rank gets the SAME --listen/--detok-addr/--broadcast-addr/--dist-port -- only rank0
+  // actually binds/connects the tokenizer-facing sockets and sends a ready ack (see minisgl_scheduler.cpp's
+  // `is_primary()` gating); non-primary ranks ignore those flags entirely but still need the TCPStore
+  // rendezvous address to be identical across the whole group.
+  for (int64_t rank = 0; rank < a.tp; ++rank) {
+    std::vector<std::string> scheduler_args = {
+        "--model-dir", a.model_dir, "--attn-backend", a.attn_backend, "--listen", backend_addr,
+        "--detok-addr", detok_addr, "--num-pages", std::to_string(a.num_pages),
+        "--max-running-req", std::to_string(a.max_running_req), "--page-size",
+        std::to_string(a.page_size), "--cache-type", a.cache_type, "--max-prefill-length",
+        std::to_string(a.max_prefill_length), "--tp-rank", std::to_string(rank), "--tp-size",
+        std::to_string(a.tp), "--dist-port", std::to_string(a.dist_port)};
+    if (rank == 0) { scheduler_args.push_back("--ready-addr"); scheduler_args.push_back(ready_addr); }
+    if (a.tp > 1) { scheduler_args.push_back("--broadcast-addr"); scheduler_args.push_back(broadcast_addr); }
+    if (!cuda_graph_bs_raw.empty()) { scheduler_args.push_back("--cuda-graph-bs"); scheduler_args.push_back(cuda_graph_bs_raw); }
+    if (a.overlap) scheduler_args.push_back("--overlap");
+    children.push_back({spawn(scheduler_exe, scheduler_args), "scheduler-" + std::to_string(rank)});
+  }
   children.push_back({spawn(tokenizer_exe,
                              {"--snapshot", a.model_dir, "--listen", detok_addr, "--create", "1", "--backend-addr",
                               backend_addr, "--frontend-addr", frontend_addr,
@@ -197,8 +218,9 @@ int main(int argc, char** argv) {
                          "tokenizer-" + std::to_string(i)});
   }
 
-  // 1 scheduler + 1 detokenizer + num_tokenizer tokenizers (design.md §6.2: "N+2" where N=num_tokenizer).
-  const size_t expected_acks = children.size();
+  // 1 scheduler ACK (only rank0 sends one, regardless of --tp -- design.md Phase 8/python's launch.py: "only
+  // the primary rank sends ack") + 1 detokenizer + num_tokenizer tokenizers (§6.2: "N+2" where N=num_tokenizer).
+  const size_t expected_acks = children.size() - static_cast<size_t>(a.tp - 1);
   size_t acked = 0;
   const auto deadline_ms = a.ready_timeout_ms;
   int64_t waited_ms = 0;
