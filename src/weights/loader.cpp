@@ -164,6 +164,15 @@ void load_weights_into(Module& model, const ModelConfig& cfg, const std::string&
     throw Error("incomplete merge groups in checkpoint: " + keys);
   }
 
+  // python's ParallelLMHead.load_state_dict: when tie_word_embeddings is set, LMHead registers no parameter
+  // of its own (embedding.cpp), but some checkpoints still SHIP an "lm_head.weight"/"lm_head.bias" tensor
+  // anyway (redundant with the tied embed_tokens) -- python explicitly pops and discards it; without the same
+  // here, it would fail pass 2's "unexpected checkpoint tensor" check below.
+  if (cfg.tie_word_embeddings) {
+    out.erase("lm_head.weight");
+    out.erase("lm_head.bias");
+  }
+
   // Pass 2: copy into the model's registered parameters (design.md §3.4 "one allocation" rule: the destination
   // tensors already exist; this is a plain copy_, no further allocation beyond what pass 1 needed).
   std::set<std::string> consumed;

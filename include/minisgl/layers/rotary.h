@@ -1,8 +1,9 @@
 #pragma once
 // python/minisgl/layers/rotary.py. Precomputes the cos/sin cache (fp32, as required by kernels::rope_inplace --
-// see docs/spikes.md Phase 3a) and applies it in place via sgl_ops. rope_scaling support (llama3/yarn) is
-// deferred to whichever model phase first needs it (none of Qwen2/Llama-3-base/Qwen3-dense require it for the
-// configs we target first); `ModelConfig::rotary.scaling` already carries the data when that lands.
+// see docs/spikes.md Phase 3a) and applies it in place via sgl_ops. rope_scaling (llama3/yarn, design.md Phase
+// 9: Llama-3's long-context configs use "llama3" scaling) adjusts inv_freq before building the cache; any
+// other rope_type throws (ModelConfig::from_json_text already rejects unknown types earlier, so this would
+// only fire if a new type is added to the config parser without a matching post_process here).
 #include <ATen/ATen.h>
 
 #include "minisgl/models/config.h"

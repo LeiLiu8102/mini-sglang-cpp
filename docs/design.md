@@ -1167,10 +1167,22 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
   - 全量 `ctest`（144 个测试，含新增 `test_tp`）：**144/144 通过**（唯一的历史已知 flaky 项 `test_sgl_ops` 的 bf16 边界容差测试本轮未复现）。
 - **未做 / 明确范围外**：`NcclDirectImpl`（对称内存优化，§6.4 本就标注可选、默认关）；TP 的**性能**扩展性（PCIe 无 NVLink，design.md §10.6 早就标注"不能测"，这次只验证正确性）；验收项第一条原文要求"与 Python 版同 TP 度对拍"，但 pod 上没有现成的多卡 Python harness 可以跑 TP=2/4——改为与已验证过的 TP=1 Python golden 对拍（对 bf16 累加顺序差异的容忍规则与 Phase 3 完全一致），这是一个明确记录的妥协，不是被忽略的缺口。
 
-### Phase 9 — 剩余模型 / MoE / 收尾 `[Pod]`
+### Phase 9 — 剩余模型 / MoE / 收尾 `[Pod]` 🟡 剩余模型部分已完成并在 A10G 上验证；MoE/shell 未开始
 
 内容：Qwen3、Llama-3、Mistral；Qwen3-MoE + `MoeBackend`（libtorch 参考实现，选项 B）；shell 模式；可选：`NcclSymmetricBuffer` 优化、Triton-AOT MoE（选项 C）、`trtllm` 骨架。
 验收：各模型 greedy 对拍；MoE 用缩小的自定义 config 做 TP=1/4 对拍；shell 手动验收；`benchmark/online` 的 Python 客户端能打通 C++ server。
+
+**完成记录（2026-12-06，剩余模型部分）**：
+
+- **新增 3 个模型文件**：`src/models/qwen3.cpp`（结构同 Qwen2，但 `has_attn_bias=false`、`has_qk_norm=true`）、`src/models/llama.cpp`、`src/models/mistral.cpp`（二者结构相同：无 attn bias、无 qk norm；`mistral.cpp` 用同一个 factory 函数注册两个 key——`"MistralForCausalLM"` 与 `"Mistral3ForConditionalGeneration"`，照搬原版 `register.py` 把两个架构名映到同一个类的写法）。每个新文件都复用已有的 `RopeAttnBlock`/`GatedMLP`/`RMSNormFused`/`VocabEmbedding`/`LMHead`，改动量与原版"每个新模型 ~85 行"的量级一致（§3.4 的改动清单当场验证）。
+- **rope_scaling 从"未实现"到完整支持**：`layers/rotary.cpp` 原来对任何非空 `scaling` 直接 throw；本阶段移植了原版 `rotary.py::_get_rope` 的 `llama3`（分段平滑插值 inv_freq）与 `yarn`（基于 beta_fast/beta_slow 的非线性 ramp）两种 post-process，这是 Llama-3.2 等长上下文 checkpoint 必需的（`rope_theta=500000`、`rope_scaling.rope_type="llama3"`）。
+- **发现并修复两个真实 bug（均由新模型的对拍测试直接暴露，没有刻意去找）**：
+  1. **`q_norm`/`k_norm` 注册在错误的层级**：`AttentionLayer`（对应原版 `AttentionLayer`，`StateLessOP`）原来自己持有并注册 `q_norm`/`k_norm`，产出的 checkpoint key 是 `self_attn.attn.q_norm.weight`；但原版的 `q_norm`/`k_norm` 实际挂在 `RopeAttn`（即本仓库的 `RopeAttnBlock`）上，key 应为 `self_attn.q_norm.weight`。Qwen2/Qwen2.5 没有 qk-norm（`has_qk_norm=false`），从未触发这条路径，直到 Qwen3 一加载就在 weight loader 里报 "missing checkpoint tensor"。修复：把 `q_norm`/`k_norm` 的所有权和注册移到 `RopeAttnBlock`，`AttentionLayer` 改为持有不拥有的裸指针（随之还修了 `sgl_kernel::rmsnorm` 要求严格 2D 连续输入、而 q/k 是跨步视图的 reshape/copy-back 问题）。
+  2. **`LMHead` untied 权重被静默忽略，改用了错误的 embedding 权重**（本阶段最严重的一个发现）：`LMHead` 构造函数无条件执行 `tied_(tied)`（每个模型文件总是把 `&model.embed_tokens` 传进来，照搬原版"指针总是传入,是否使用由 `tie_word_embeddings` 决定"的写法），但 `forward()` 只看 `tied_` 是否非空来决定走哪条权重——于是任何 `tie_word_embeddings=false` 的模型都会用 embedding 权重算 logits,而不是已经从 checkpoint 正确加载进 `weight` 的那份。Qwen2.5-0.5B/Llama-3.2-1B/Qwen3-0.6B 全部 `tie_word_embeddings=true`，从未暴露；TinyLlama-1.1B 与 Mistral-7B（`tie_word_embeddings=false`）一跑就在 prefill 的 top-1 上完全跑偏（真实 token 索引、不是 bf16 噪声级别的偏差）。用"隐藏状态逐层对拍"（embedding 输出、每层输出、最终 norm 输出全部与 Python 逐元素吻合，只有最后的 `lm_head.forward` 输出跑偏）精确定位。修复：只有 `tie_word_embeddings=true` 时才把 `tied_` 设为非空。
+- **Golden 数据**：`tools/py_golden_gen.py` 跑真实原版 Python Engine，为 4 个新配置各生成 10 个 case、8 步贪心（`tests/golden/{qwen3_06b,llama32_1b,tinyllama_11b,mistral7b}_bfloat16.json`）：`Qwen/Qwen3-0.6B`（per-head qk-norm）、`unsloth/Llama-3.2-1B-Instruct`（llama3 rope scaling，`tie_word_embeddings=true`）、`TinyLlama/TinyLlama-1.1B-Chat-v1.0`（朴素 Llama，`tie_word_embeddings=false`）、`unsloth/Mistral-7B-Instruct-v0.3`（`tie_word_embeddings=false`，32q/8kv GQA）。
+- **`tests/gpu/test_model_oracle.cpp`**（新增）：与 `test_qwen2_oracle.cpp` 同构但架构无关（`TinyEngine` 只调用 `create_model`/`load_weights_into`，不出现任何具体模型类名）的参数化对拍测试，每个模型一个 `(snapshot env var, golden env var)` 对，默认均为空触发 `GTEST_SKIP`。额外发现并修了一条测试自身的策略缺口：prefill 步的 top-1 比较原来是裸 `EXPECT_EQ`，没有套用"margin 很小时允许分叉"的容忍规则（token 序列比较那里已经有），而 Llama-3.2 case 9 恰好在 margin=0.0（完全并列）时触发——补上同样的 near-tie 豁免。
+- **验证**：全量 `ctest`（145 个测试）：**145/145 通过**。4 个新模型 `test_model_oracle` 全部 0 个"真实不一致"。另外用真实 `minisgl_launcher`（非 TP，`--model-dir` 指向各快照）对 TinyLlama、Mistral-7B、Qwen3-0.6B 各发一条真实 `/v1/chat/completions` 请求，回复连贯（如 Mistral 正确列出三原色，Qwen3 按其习惯输出 `<think>` 块），显存干净回落到 0。
+- **未做 / 明确范围外**（留给本阶段后续）：Qwen3-MoE + `MoeBackend`（libtorch 参考实现）、shell 模式、`NcclSymmetricBuffer`/Triton-AOT MoE/`trtllm` 骨架——均未开始。
 
 ---
 

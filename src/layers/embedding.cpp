@@ -29,9 +29,10 @@ at::Tensor VocabEmbedding::forward(const at::Tensor& ids, Context& ctx) const {
 
 LMHead::LMHead(int64_t num_embeddings, int64_t hidden_size, bool tie_word_embeddings, VocabEmbedding* tied,
               at::TensorOptions opts, TpInfo tp)
-    : tied_(tied), num_embeddings_(num_embeddings), tp_size_(tp.size) {
+    : num_embeddings_(num_embeddings), tp_size_(tp.size) {
   if (tie_word_embeddings) {
     MINISGL_CHECK(tied != nullptr, "tie_word_embeddings requires a tied embedding");
+    tied_ = tied;
     local_vocab_ = tied->local_vocab();
   } else {
     VocabEmbedding sizing(num_embeddings, hidden_size, opts, tp);  // reuse its ceil-division math
