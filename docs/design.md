@@ -1250,7 +1250,7 @@ tests/
 7. **TP**：`--tp 2`、`--tp 4` 重跑 1–6。
 8. **混合配置矩阵**（用脚本生成，每格跑场景 3）：`attn ∈ {fa, fi, fa,fi}` × `cache ∈ {radix, naive}` × `page_size ∈ {1, 64}` × `overlap ∈ {on, off}` × `graph ∈ {on, off}` × `tp ∈ {1, 2}`。完整笛卡尔积 96 格偏多，用 pairwise（all-pairs）取约 12–15 格。✅ **已完成**，见下方完成记录（2026-12-07）。
 9. **跨语言**：C++ scheduler + Python tokenizer/api_server，以及 Python scheduler + C++ tokenizer/api_server（验证线格式兼容，见 §7）。✅ **已完成**，见下方完成记录（2026-12-07）。
-10. **兼容 benchmark**：原版 `benchmark/online/bench_simple.py` 直接打 C++ server，吞吐/延迟与原版同量级（不设阈值，仅记录对比）。
+10. **兼容 benchmark**：原版 `benchmark/online/bench_simple.py` 直接打 C++ server，吞吐/延迟与原版同量级（不设阈值，仅记录对比）。✅ **已完成**，见下方完成记录（2026-12-07）。
 
 **完成记录（2026-12-07，§10.4 item 9 跨语言混合部署）**：
 
@@ -1272,6 +1272,23 @@ tests/
 - **验收结果**：10/10 格全部通过；pod 上 `nvidia-smi` 全程、结束后均为 0 MiB，无残留进程。
 
 **已知限制（本次新确认，非本阶段新引入）**：`fi` attention backend 仅支持 `GQA = num_attention_heads/num_key_value_heads >= 4` 的模型（`include/minisgl/attention/fi.h`/`src/attention/fi.cpp` 只实现 `use_tensor_cores=true` 路径）。GQA<4 的模型（例如 `Qwen3-0.6B`，GQA=2）在 `--attn-backend fi`（或 `fa,fi`/`fi,fa`，因为 decode 侧是 `fi`）下会产出乱码而非报错——**这是一个静默正确性缺口，不是 crash**，使用者需要自己知道按 GQA 选择 backend。本仓库所有 golden/oracle 测试恰好只用 GQA≥4 的模型，所以之前从未暴露。修复需要新增 `use_tensor_cores=false` 的 `BatchDecodeWithPagedKVCacheWrapper` 适配 + plan-args golden test，判定为可选的后续工作（与 `NcclSymmetricBuffer`/Triton-AOT MoE/`trtllm` 同一优先级），不计入 Phase 9 或本节验收范围。
+
+**完成记录（2026-12-07，§10.4 item 10 兼容 benchmark）**：
+
+没有重新实现一个 benchmark 脚本——直接把原版仓库自带的 `benchmark/online/bench_simple.py`（connect `openai.AsyncOpenAI`、随机生成 64 条长度随机的 prompt、`TEST_BS=[64]` 并发打、`ignore_eos=True` 固定输出长度）原样跑在 pod 上，先打真实 `minisgl_launcher`（C++），再打原版 `python -m minisgl`（Python），同一个模型（`Qwen2.5-0.5B-Instruct`，和本仓库其余 oracle 测试共用的默认模型）、同一套参数（`--attn fa --cache-type radix --page-size 1 --num-pages 32000 --max-running-req 64`，`--port 1919` 匹配脚本硬编码的端口）、同一个随机种子（脚本自己 `random.seed(42)`）。
+
+| 指标 | C++ (`minisgl_launcher`) | Python (原版 `python -m minisgl`) |
+|---|---|---|
+| Num requests / tokens | 64 / 31232 | 64 / 31168 |
+| TTFT avg (p50/p90/p99/max) | 14171 ms (14655/26211/27992/27992) | 11666 ms (12072/21345/22732/22732) |
+| TPOT avg (p50/p90/p99/max) | 6.41 ms (5.68/6.15/6.94/226.77) | 5.09 ms (4.44/4.80/9.51/223.49) |
+| E2E avg (p50/p90/p99/max) | 17.29 s (17.11/27.86/32.70/32.70) | 14.14 s (14.60/22.59/26.17/26.17) |
+| Duration | 32.78 s | 26.25 s |
+| Throughput | 952.63 token/s / 1.95 req/s | 1187 token/s / 2.44 req/s |
+
+不设阈值（design.md 原话），只记录对比：**C++ 版比 Python 版慢约 20–25%**（吞吐、TTFT、TPOT、E2E 全部同方向），同一量级，不是量级差异（没有 5x/10x 那种说明 scheduler 逻辑写错了的情况）。这个差距在预期内、暂不展开调优——Phase 7 的完成记录里已经明确把"decode 吞吐基准测试"标为"留作后续性能工作"，这里只是把这条尾款补齐成一次真实的、有具体数字的记录，而不是继续展开去做 profiling/调优（那是一个新的、独立的性能工作项，design.md 本就没把它放进"完成"的验收范围）。
+- **一个真实的测试基础设施坑（和两个引擎本身都无关）**：用 `nohup python3 -m minisgl ... &` 的方式起 Python 参考服务器做对比时，`kill` 父进程后 `multiprocessing.Process` 启的 scheduler/tokenizer 子进程没有一起退出（`nvidia-smi` 显示 GPU 0 残留 2395 MiB，`ps` 能看到两个存活的 `spawn_main` 子进程）——因为 `nohup ... &` 起的父进程被 kill 时，Python 自己的 `multiprocessing` 没有对应的 `PR_SET_PDEATHSIG`/信号转发机制去通知子进程。手动 `kill -9` 两个子进程后显存立刻回落到 0。这不是 Python 引擎本身的 bug（真实的 CLI 用法是前台运行、Ctrl-C 触发 `KeyboardInterrupt` → `scheduler.shutdown()`，这条路径没问题，`launch.py` 里也确实处理了），只是我这次用 `nohup+&` 驱动它做对比测试时没有复刻等价的信号转发——记录在这里，供以后再跑这类对比测试时注意（C++ 的 `minisgl_launcher` 本身没有这个问题：它自己的 `terminate_all` 逻辑 + 子进程的 `PR_SET_PDEATHSIG` 覆盖了这种情况）。
+- **验收结果**：C++/Python 两次运行后 `nvidia-smi` 均干净回落到 0 MiB（在手动清理上述残留子进程后）。
 
 ### 10.5 稳定性与故障注入
 
