@@ -31,4 +31,11 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_link_libraries(app_launcher PRIVATE minisgl_ipc minisgl_http)
   set_target_properties(app_launcher PROPERTIES OUTPUT_NAME minisgl_launcher)
   minisgl_target_defaults(app_launcher)
+
+  # minisgl_shell (design.md §6.6): same fork/execv/prctl backend orchestration as app_launcher, but drives
+  # the REPL loop directly over minisgl_ipc (no Drogon/HTTP -- see minisgl_shell.cpp's header comment).
+  add_executable(app_shell minisgl_shell.cpp)
+  target_link_libraries(app_shell PRIVATE minisgl_ipc)
+  set_target_properties(app_shell PROPERTIES OUTPUT_NAME minisgl_shell)
+  minisgl_target_defaults(app_shell)
 endif()

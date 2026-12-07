@@ -1167,7 +1167,7 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
   - 全量 `ctest`（144 个测试，含新增 `test_tp`）：**144/144 通过**（唯一的历史已知 flaky 项 `test_sgl_ops` 的 bf16 边界容差测试本轮未复现）。
 - **未做 / 明确范围外**：`NcclDirectImpl`（对称内存优化，§6.4 本就标注可选、默认关）；TP 的**性能**扩展性（PCIe 无 NVLink，design.md §10.6 早就标注"不能测"，这次只验证正确性）；验收项第一条原文要求"与 Python 版同 TP 度对拍"，但 pod 上没有现成的多卡 Python harness 可以跑 TP=2/4——改为与已验证过的 TP=1 Python golden 对拍（对 bf16 累加顺序差异的容忍规则与 Phase 3 完全一致），这是一个明确记录的妥协，不是被忽略的缺口。
 
-### Phase 9 — 剩余模型 / MoE / 收尾 `[Pod]` 🟡 剩余模型 + MoE 已完成并在 A10G 上验证；shell 未开始
+### Phase 9 — 剩余模型 / MoE / 收尾 `[Pod]` ✅ 已完成并在 A10G 上验证（可选的 `NcclSymmetricBuffer`/Triton-AOT MoE/`trtllm` 骨架仍未做）
 
 内容：Qwen3、Llama-3、Mistral；Qwen3-MoE + `MoeBackend`（libtorch 参考实现，选项 B）；shell 模式；可选：`NcclSymmetricBuffer` 优化、Triton-AOT MoE（选项 C）、`trtllm` 骨架。
 验收：各模型 greedy 对拍；MoE 用缩小的自定义 config 做 TP=1/4 对拍；shell 手动验收；`benchmark/online` 的 Python 客户端能打通 C++ server。
@@ -1193,7 +1193,17 @@ struct BatchBackendMsg { std::vector<BackendMsg> data; };   // 递归：需要 b
 - **CLI**：`minisgl_scheduler`/`minisgl_launcher` 新增 `--moe-backend NAME`（默认 `"fused"`，目前唯一注册的后端，与原版"auto 目前总是解析成 fused"的现状一致），透传给 `EngineConfig::moe_backend_name`。
 - **Golden 数据与验证**：用 `amd-quark/tiny-random-qwen3_moe`（`hidden=128, heads=2, kv=1, head_dim=64, experts=4, top_k=2, layers=2, tie_word_embeddings=true`——`head_dim` 必须在 FlashInfer rope 要求的 `{64,128,256,512}` 集合里，排除了另几个 `head_dim∈{8,16,32}` 的"更小"候选）跑 `tools/py_golden_gen.py` 生成 `tests/golden/qwen3_moe_tiny_bfloat16.json`（10 case、8 步贪心）；`test_model_oracle.cpp` 新增 `Qwen3Moe` 参数化实例（第 5 个），**0 个"真实不一致"**（1 个 margin 本就很小的容忍 tie-break）；全量 `ctest` 仍是 **145/145**（`test_model_oracle` 本身只是其中 1 个 ctest 条目，内部跑 5 个 gtest 参数化实例，新增的第 5 个不改变 ctest 层面的计数）。另外用真实 `minisgl_launcher` 对该 tiny checkpoint 发一条 `/v1/chat/completions` 请求，服务端正常返回（tiny 随机权重下内容本身无意义，但流程不崩溃、显存干净回落到 0）。
 - **未覆盖**：untied-embedding（`tie_word_embeddings=false`）+ MoE 的组合未单独跑 oracle 对拍——`LMHead` 的 tied/untied 分支是模型无关的既有代码，已在 Phase 9 dense 部分（TinyLlama/Mistral）独立验证过，与 MoE 路径（`MoeMLP`/`MoELayer`/`FusedMoe`）没有交互面，判定为不需要重复覆盖；真正带 untied 的 tiny Qwen3-MoE 候选checkpoint 用的是 transformers 5.2.0 新引入的 `rope_parameters` 配置键（本项目的 `config.cpp` 只解析旧的 `rope_theta`/`rope_scaling` 键，属于 Phase 9 范围外的新 HF 配置格式），未采用。
-- **未做 / 明确范围外**（留给本阶段后续）：shell 模式、`NcclSymmetricBuffer`/Triton-AOT MoE（选项 C）/`trtllm` 骨架——均未开始。
+- **未做 / 明确范围外**：`NcclSymmetricBuffer`/Triton-AOT MoE（选项 C）/`trtllm` 骨架——均未开始，design.md §9 本就标注为可选/低优先级。
+
+**完成记录（2026-12-07，shell 模式部分）**：
+
+- **`minisgl_shell`（`apps/minisgl_shell.cpp`，新增）**：原版 `shell.py`→`launch_server(run_shell=True)`→`server/api_server.py::shell()` 的移植。后端编排（fork+execv 拉起 scheduler/tokenizer/detokenizer、等 ready ack、SIGTERM 再 SIGKILL 收尾、`/proc/self/exe` 定位同目录可执行文件）**直接复用 `minisgl_launcher.cpp` 的既有写法**——同样的理由、同样的 Linux-only `prctl` 依赖——区别是从不启动 Drogon/`ApiServer`/HTTP：REPL 循环直接用一对 `ipc::PushQueue<TokenizerMsg>`/`ipc::PullQueue<FrontendMsg>`（与 `minisgl_tokenizer.cpp`/`minisgl_scheduler.cpp` 已经在用的原语完全相同）发送/接收，不经过 `http::RequestTable`/`ZmqIoThread`——那套机制的存在理由是"让 Drogon 的多个 IO 线程安全共享一个 ZMQ socket"（design.md §6.1），shell 是单线程、同一时刻只有一个 uid 在跑（`max_running_req` 强制为 1，同原版 `server/args.py` 的 `run_shell` 覆写），不需要这层机制,这点与原版 `FrontendManager` 本身"单 asyncio 线程、ack_map/event_map 不用锁"的结构更接近，而不是 C++ `ApiServer` 的多 IO 线程结构。
+  - 聊天历史：`vector<pair<string,string>>`（user, assistant），每轮展开成交替的 `ChatMessage`（`vector<pair<string,string>>` = `{role,content}`）序列 + 本轮新输入，整体作为 `TokenizeMsg::text` 的 `vector<ChatMessage>` 分支发送——**chat template 渲染（minja）仍在 tokenizer 进程那一侧做**，shell 自己不碰 minja/jinja，与原版"shell 只发 `List[Message]`，tokenizer 侧套用模板"的职责划分完全一致。
+  - `/reset` 清空历史；`/exit` 和 Ctrl-D（`std::getline` 返回 false，对应 Python 的 `EOFError`）都触发同一条收尾路径（`terminate_all` + `cleanup_sockets`）；未知 `/`-开头命令打一行警告后继续循环（原版是 raise 未捕获异常直接崩溃——这里选择更宽容的行为，不中断会话,是本次移植唯一的行为偏离点，已记录）。
+  - 流式输出：逐 `UserReply.incremental_output` 直接 `std::cout <<` + `flush`，打字机效果，与原版 `print(msg, end="", flush=True)` 等价；去掉了原版 SSE 帧（`"data: ..."`/`"[DONE]"`）解析的那一层，因为 C++ 版走的是裸 ZMQ 消息而不是真的 HTTP SSE。
+  - `prompt_toolkit`（历史/自动补全）未移植——design.md 本就把 `linenoise`/`replxx` 标为可选，采用最简单的 `std::getline`，提示符固定为 `"$ "`，与原版一致。
+  - `SamplingParams`：`max_tokens=2048`（同原版 `ENV.SHELL_MAX_TOKENS` 默认值），其余 `temperature`/`top_k`/`top_p` 字段原样编码进消息（线格式对齐），但 `Sampler` 目前只有贪心一条路径（`sample.h`），这些值暂无实际采样效果——与原版"该字段已经在但贪心引擎还用不上"的现状一致,不是回归。
+- **验证**：pod 上用真实 `Qwen/Qwen3-0.6B`（非 tiny/随机权重）跑了 3 个真实交互场景：(a) 单轮提问 + `/exit`——连贯回答、正确输出 `<think>` 推理块；(b) 多轮对话，中途 `/reset` 清空历史再问一个新问题——确认第二个回答完全不引用被清空的上一轮内容,证明历史真的被清空而不是只是没显示；(c) Ctrl-D（管道 EOF）退出——干净打印 `Exiting shell...` 并以 exit code 0 退出。三次运行后 `nvidia-smi` 均显示 4 张卡 0 MiB，无残留进程。另外全量 `ctest`（145 个测试）：**145/145 通过**（shell 是纯手动验收项，没有新增自动化测试,与原版 design.md §9 验收标准"shell 手动验收"一致）。
 
 ---
 
