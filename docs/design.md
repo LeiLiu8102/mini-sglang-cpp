@@ -1275,18 +1275,19 @@ tests/
 
 **完成记录（2026-12-07，§10.4 item 10 兼容 benchmark）**：
 
-没有重新实现一个 benchmark 脚本——直接把原版仓库自带的 `benchmark/online/bench_simple.py`（connect `openai.AsyncOpenAI`、随机生成 64 条长度随机的 prompt、`TEST_BS=[64]` 并发打、`ignore_eos=True` 固定输出长度）原样跑在 pod 上，先打真实 `minisgl_launcher`（C++），再打原版 `python -m minisgl`（Python），同一个模型（`Qwen2.5-0.5B-Instruct`，和本仓库其余 oracle 测试共用的默认模型）、同一套参数（`--attn fa --cache-type radix --page-size 1 --num-pages 32000 --max-running-req 64`，`--port 1919` 匹配脚本硬编码的端口）、同一个随机种子（脚本自己 `random.seed(42)`）。
+没有重新实现一个 benchmark 脚本——直接把原版仓库自带的 `benchmark/online/bench_simple.py`（connect `openai.AsyncOpenAI`、随机生成 64 条长度随机的 prompt、`TEST_BS=[64]` 并发打、`ignore_eos=True` 固定输出长度）原样跑在 pod 上，先打真实 `minisgl_launcher`（C++），再打原版 `python -m minisgl`（Python），同一个模型（`Qwen2.5-0.5B-Instruct`，和本仓库其余 oracle 测试共用的默认模型）、同一个随机种子（脚本自己 `random.seed(42)`）。
 
-| 指标 | C++ (`minisgl_launcher`) | Python (原版 `python -m minisgl`) |
+**第一次跑的结果是错的，记录一下这个错误本身**：第一次只给 C++ 传了 `--attn fa --cache-type radix --page-size 1 --num-pages 32000 --max-running-req 64`，**没有**传 `--overlap`/`--cuda-graph-bs`——而这两项在 C++ 端默认是关闭的（`overlap=false`、`cuda_graph_bs` 空=不开图）。Python 端完全没有对应传参，但 Python 的默认行为是**两者都开**（`ENV.DISABLE_OVERLAP_SCHEDULING` 默认 `False`；`server/args.py` 的 `cuda_graph_max_bs` 默认 `None`，`engine/graph.py` 在 `None` 时自动算出 `[1,2,4,8,...,160]` 的图尺寸列表并直接开始捕获——这在 Python 服务器自己的启动日志里能直接看到"Start capturing CUDA graphs..."一行，第一次跑的时候这行日志就在眼前却没有意识到对应到 C++ 侧少传了什么）。第一次的结果（C++ 952.63 token/s vs Python 1187 token/s，慢 ~20%）因此不是"C++ 版本身慢"，而是**"关掉两个最大优化的 C++ 版"对"开满优化的 Python 版"**，不是一次公平对比。
+
+**修正后（两侧都开 `--overlap` + CUDA graph，C++ 显式传 `--cuda-graph-bs 1,2,4,8,16,24,32,40,48,56,64` 对齐 Python 的自动图尺寸列表）**：
+
+| 指标 | C++（`--overlap --cuda-graph-bs ...`） | Python（默认，overlap+graph 都开） |
 |---|---|---|
-| Num requests / tokens | 64 / 31232 | 64 / 31168 |
-| TTFT avg (p50/p90/p99/max) | 14171 ms (14655/26211/27992/27992) | 11666 ms (12072/21345/22732/22732) |
-| TPOT avg (p50/p90/p99/max) | 6.41 ms (5.68/6.15/6.94/226.77) | 5.09 ms (4.44/4.80/9.51/223.49) |
-| E2E avg (p50/p90/p99/max) | 17.29 s (17.11/27.86/32.70/32.70) | 14.14 s (14.60/22.59/26.17/26.17) |
-| Duration | 32.78 s | 26.25 s |
-| Throughput | 952.63 token/s / 1.95 req/s | 1187 token/s / 2.44 req/s |
+| TTFT avg | 11705 ms | 11666 ms |
+| TPOT avg | 5.28 ms | 5.09 ms |
+| Throughput | 1155 token/s | 1187 token/s |
 
-不设阈值（design.md 原话），只记录对比：**C++ 版比 Python 版慢约 20–25%**（吞吐、TTFT、TPOT、E2E 全部同方向），同一量级，不是量级差异（没有 5x/10x 那种说明 scheduler 逻辑写错了的情况）。这个差距在预期内、暂不展开调优——Phase 7 的完成记录里已经明确把"decode 吞吐基准测试"标为"留作后续性能工作"，这里只是把这条尾款补齐成一次真实的、有具体数字的记录，而不是继续展开去做 profiling/调优（那是一个新的、独立的性能工作项，design.md 本就没把它放进"完成"的验收范围）。
+不设阈值（design.md 原话），只记录对比：两者相差约 **2.7%**，基本持平，而不是第一次跑出来的 ~20%。这个量级的差距在预期内，不展开调优——Phase 7 的完成记录里已经明确把"decode 吞吐基准测试"标为"留作后续性能工作"，这里只是把这条尾款补齐成一次真实、公平、有具体数字的记录。
 - **一个真实的测试基础设施坑（和两个引擎本身都无关）**：用 `nohup python3 -m minisgl ... &` 的方式起 Python 参考服务器做对比时，`kill` 父进程后 `multiprocessing.Process` 启的 scheduler/tokenizer 子进程没有一起退出（`nvidia-smi` 显示 GPU 0 残留 2395 MiB，`ps` 能看到两个存活的 `spawn_main` 子进程）——因为 `nohup ... &` 起的父进程被 kill 时，Python 自己的 `multiprocessing` 没有对应的 `PR_SET_PDEATHSIG`/信号转发机制去通知子进程。手动 `kill -9` 两个子进程后显存立刻回落到 0。这不是 Python 引擎本身的 bug（真实的 CLI 用法是前台运行、Ctrl-C 触发 `KeyboardInterrupt` → `scheduler.shutdown()`，这条路径没问题，`launch.py` 里也确实处理了），只是我这次用 `nohup+&` 驱动它做对比测试时没有复刻等价的信号转发——记录在这里，供以后再跑这类对比测试时注意（C++ 的 `minisgl_launcher` 本身没有这个问题：它自己的 `terminate_all` 逻辑 + 子进程的 `PR_SET_PDEATHSIG` 覆盖了这种情况）。
 - **验收结果**：C++/Python 两次运行后 `nvidia-smi` 均干净回落到 0 MiB（在手动清理上述残留子进程后）。
 
