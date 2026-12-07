@@ -1249,8 +1249,18 @@ tests/
 6. **取消**：流式请求读几个 chunk 后断开，断言 scheduler 日志出现 abort 且 KV 回收（`check_integrity` 通过，可用空闲时的 integrity 日志）。
 7. **TP**：`--tp 2`、`--tp 4` 重跑 1–6。
 8. **混合配置矩阵**（用脚本生成，每格跑场景 3）：`attn ∈ {fa, fi, fa,fi}` × `cache ∈ {radix, naive}` × `page_size ∈ {1, 64}` × `overlap ∈ {on, off}` × `graph ∈ {on, off}` × `tp ∈ {1, 2}`。完整笛卡尔积 96 格偏多，用 pairwise（all-pairs）取约 12–15 格。
-9. **跨语言**：C++ scheduler + Python tokenizer/api_server，以及 Python scheduler + C++ tokenizer/api_server（验证线格式兼容，见 §7）。
+9. **跨语言**：C++ scheduler + Python tokenizer/api_server，以及 Python scheduler + C++ tokenizer/api_server（验证线格式兼容，见 §7）。✅ **已完成**，见下方完成记录（2026-12-07）。
 10. **兼容 benchmark**：原版 `benchmark/online/bench_simple.py` 直接打 C++ server，吞吐/延迟与原版同量级（不设阈值，仅记录对比）。
+
+**完成记录（2026-12-07，§10.4 item 9 跨语言混合部署）**：
+
+此前 `tests/interop/test_full_pipeline.py`/`test_python_cpp_ipc.py` 只是**用 Python 测试脚本驱动真实 C++ 二进制**（Python 充当测试框架，不充当被测服务进程本身），没有真正验证过"一个真实运行的 Python 进程"和"一个真实运行的 C++ 进程"互相通信——而这正是 §7.2 强调的"线格式保持一致，使 Python 版和 C++ 版进程可以互相通信"这条设计约束本身要被测的东西。新增 `tests/interop/test_mixed_deployment.py` + `tests/interop/_mixed_py_tokenizer.py` 补上这一点：
+
+- **拓扑**：测试脚本自己只扮演 HTTP/api_server 这一层最外侧的角色（bind 一个 frontend PULL，push 一条 `TokenizeMsg`，drain 流式 `UserReply`）——调度器和 tokenizer 进程完全无法感知请求是不是来自真的 HTTP 层，这与 `test_full_pipeline.py` 的角色划分（Python 脚本既当驱动又代表"受测对象之一"）不同。
+- **场景 `cpp_sched_py_tok`**：真实 C++ `minisgl_scheduler` 二进制 + 真实 Python `tokenize_worker`（直接复用本项目 `python/minisgl/tokenizer/server.py` 的生产函数，不是重新实现的 mock）。
+- **场景 `py_sched_cpp_tok`**：真实 Python `Scheduler`（复用生产 `SchedulerConfig`/`Scheduler`，构造方式与原版自带的 `tests/core/test_scheduler.py` 一致）+ 真实 C++ `minisgl_tokenizer` 二进制。`SchedulerConfig.backend_create_detokenizer_link` 硬编码为 `True`（它本就没考虑过"tokenizer 是独立进程"这种拓扑），测试里 monkeypatch 成 `False`，让 C++ tokenizer（而非 Python scheduler）去 `bind` 共享的 tokenizer/detokenizer 地址——其余字段/地址全部用生产 `SchedulerConfig`/`ServerArgs` 的真实属性（`zmq_backend_addr`/`zmq_detokenizer_addr`），不是另外编的地址。
+- **两个场景都在 pod 上用真实 `Qwen/Qwen3-0.6B`（非 tiny/随机权重）跑通**：对同一个 prompt（`"The capital of France is"`，贪心，`max_tokens=8`）各自产出非空、连贯的续写（`" Paris. The capital of France is also"` / `" Paris. The capital of France is"`，8 token 内两者前几个 token 完全一致，符合贪心语义），退出码 0，GPU 显存在两次运行后都干净回落到 0 MiB、无残留进程。
+- **一个真实踩到的坑**：`py_sched_cpp_tok` 场景最初用 `mp.set_start_method("spawn", force=True)` 启动 Python `Scheduler` 子进程，但测试脚本本身没有 `if __name__ == "__main__":` 保护——`spawn` 会在子进程里重新 `import` 这个脚本当作 `__main__`，导致子进程重新执行脚本顶层所有代码（包括再次尝试 spawn），触发 Python 自带的"attempted to start a new process before bootstrapping finished" `RuntimeError`。修复：去掉显式 `spawn`，用 Linux 默认的 `fork`（不会重新 import 脚本），因为这整套 interop 测试本就是 Linux-only、pod-only 的。
 
 ### 10.5 稳定性与故障注入
 
