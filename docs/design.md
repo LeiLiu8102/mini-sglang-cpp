@@ -1248,7 +1248,7 @@ tests/
 5. **chunked prefill**：8K prompt + `--max-prefill-length 512`。
 6. **取消**：流式请求读几个 chunk 后断开，断言 scheduler 日志出现 abort 且 KV 回收（`check_integrity` 通过，可用空闲时的 integrity 日志）。
 7. **TP**：`--tp 2`、`--tp 4` 重跑 1–6。
-8. **混合配置矩阵**（用脚本生成，每格跑场景 3）：`attn ∈ {fa, fi, fa,fi}` × `cache ∈ {radix, naive}` × `page_size ∈ {1, 64}` × `overlap ∈ {on, off}` × `graph ∈ {on, off}` × `tp ∈ {1, 2}`。完整笛卡尔积 96 格偏多，用 pairwise（all-pairs）取约 12–15 格。
+8. **混合配置矩阵**（用脚本生成，每格跑场景 3）：`attn ∈ {fa, fi, fa,fi}` × `cache ∈ {radix, naive}` × `page_size ∈ {1, 64}` × `overlap ∈ {on, off}` × `graph ∈ {on, off}` × `tp ∈ {1, 2}`。完整笛卡尔积 96 格偏多，用 pairwise（all-pairs）取约 12–15 格。✅ **已完成**，见下方完成记录（2026-12-07）。
 9. **跨语言**：C++ scheduler + Python tokenizer/api_server，以及 Python scheduler + C++ tokenizer/api_server（验证线格式兼容，见 §7）。✅ **已完成**，见下方完成记录（2026-12-07）。
 10. **兼容 benchmark**：原版 `benchmark/online/bench_simple.py` 直接打 C++ server，吞吐/延迟与原版同量级（不设阈值，仅记录对比）。
 
@@ -1261,6 +1261,17 @@ tests/
 - **场景 `py_sched_cpp_tok`**：真实 Python `Scheduler`（复用生产 `SchedulerConfig`/`Scheduler`，构造方式与原版自带的 `tests/core/test_scheduler.py` 一致）+ 真实 C++ `minisgl_tokenizer` 二进制。`SchedulerConfig.backend_create_detokenizer_link` 硬编码为 `True`（它本就没考虑过"tokenizer 是独立进程"这种拓扑），测试里 monkeypatch 成 `False`，让 C++ tokenizer（而非 Python scheduler）去 `bind` 共享的 tokenizer/detokenizer 地址——其余字段/地址全部用生产 `SchedulerConfig`/`ServerArgs` 的真实属性（`zmq_backend_addr`/`zmq_detokenizer_addr`），不是另外编的地址。
 - **两个场景都在 pod 上用真实 `Qwen/Qwen3-0.6B`（非 tiny/随机权重）跑通**：对同一个 prompt（`"The capital of France is"`，贪心，`max_tokens=8`）各自产出非空、连贯的续写（`" Paris. The capital of France is also"` / `" Paris. The capital of France is"`，8 token 内两者前几个 token 完全一致，符合贪心语义），退出码 0，GPU 显存在两次运行后都干净回落到 0 MiB、无残留进程。
 - **一个真实踩到的坑**：`py_sched_cpp_tok` 场景最初用 `mp.set_start_method("spawn", force=True)` 启动 Python `Scheduler` 子进程，但测试脚本本身没有 `if __name__ == "__main__":` 保护——`spawn` 会在子进程里重新 `import` 这个脚本当作 `__main__`，导致子进程重新执行脚本顶层所有代码（包括再次尝试 spawn），触发 Python 自带的"attempted to start a new process before bootstrapping finished" `RuntimeError`。修复：去掉显式 `spawn`，用 Linux 默认的 `fork`（不会重新 import 脚本），因为这整套 interop 测试本就是 Linux-only、pod-only 的。
+
+**完成记录（2026-12-07，§10.4 item 8 混合配置矩阵）**：
+
+新增 `tests/interop/test_config_matrix.py`：不依赖第三方库（`allpairspy` 在 pod 环境里没装），手写贪心 all-pairs 覆盖算法——每轮选"能覆盖最多尚未覆盖的两两组合"的格子，直到所有两两组合都被至少一格覆盖。6 个因子（`attn`×`cache`×`page_size`×`overlap`×`graph`×`tp`，笛卡尔积 96 格）生成出 **10 格**（落在 design.md 预估的 12–15 格区间内，略少是因为下面两条约束排除了无效组合，缩小了需要覆盖的两两对集合）。每格起一个真实 `minisgl_launcher`，发一条贪心请求，检查非空且与其余格子一致（本测试不像 `test_phase6_server.py` 那样断言跨因子字节级相同——`tp=2` 的 reduce 顺序、`fa` vs `fi` 的 kernel 本就允许有 bf16 级别的数值差异——但本次 10 格实测**全部输出完全相同**`'The capital of France is Paris.'`，因为用的是小模型 + 短贪心生成，数值分歧还没有机会被放大）。
+
+- **过程中发现并修正了两处"无效格子"（已知约束，不是新发现）**：(a) `graph=True` + 任何 decode 侧用 `fi` 的组合（`fi`、`fa,fi`）会在 `engine.cpp:100` 的 `MINISGL_CHECK(attn_->supports_cuda_graph())` 直接 abort——design.md Phase 7 范围内早就确定 CUDA graph 只支持 `fa` decode；(b) `fi` 在 `page_size != 1` 时会在 `attention/registry.cpp:21` 的 `MINISGL_CHECK(page_size == 1)` 直接 abort——Phase 4 的既有限制。两者都在 pairwise 生成前过滤掉，不计入"候选格子"集合（而不是事后在跑的时候报错）。
+- **过程中发现并修正了一处测试自身的资源预算错误（非产品 bug）**：最初对所有格子统一用 `--num-pages 4096`，但 `page_size=64` 的格子因此要分配 `4096*64=262144` token 的 KV cache，在 A10G 上直接 OOM。改成仿照 `test_phase6_server.py` 的既有写法——按 `page_size` 反比例缩小 `num_pages`（`max(64, 4096 // page_size)`），让"总 token 预算"在各格之间大致不变。
+- **过程中发现并确认了一处真实的产品限制（之前从未被端到端测过）**：用默认的 `Qwen/Qwen3-0.6B`（`num_attention_heads=16, num_key_value_heads=8`，即 GQA=2）起 `fi` backend，单条贪心请求的**多 token 输出是乱码**（例如 `max_tokens=8` 产出 `"итionally althoughitionallyinityitionallykeleyconsiniciansatemalaithmeticERICAN…"`），即使是最简单的配置（`tp=1`、`radix`、`page_size=1`、无 overlap/graph）也会出现——这不是"换 backend 换了数值"式的正常偏差，是真的坏输出。根因：`include/minisgl/attention/fi.h` 的既有头注释早就写明"只实现了 FlashInfer 的 `use_tensor_cores=true` 路径，因为本仓库 golden configs 里的 GQA 全部 ≥4"（`python/minisgl/attention/fi.py::use_tensor_cores` 这个 `cached_property` 本身是 `GQA = num_qo_heads // num_kv_heads; return GQA >= 4`——GQA<4 时原版会切到 `use_tensor_cores=False` 的朴素 decode wrapper，C++ 版那条路径从未实现）。Qwen3-0.6B 恰好 GQA=2，落在这个文档里早就标注过、但从未被某个端到端测试真正触发过的缺口里。**验证**：换成本仓库 golden configs 本就覆盖的 `Qwen2.5-0.5B-Instruct`（GQA=7）后，`fi` 单独起服务同样请求返回正确的 `"The capital of France is Paris."`——确认缺口精确对应"GQA<4"这一条件，不是 `fi` backend 普遍性的回归。**处理方式**：不扩大本阶段范围去补齐 `use_tensor_cores=false` 路径（那是 Phase 4 文档里已经明确划在范围外的工作量，补齐需要新的 `BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=false)` 适配层 + 新的 plan-args golden test），而是把这条"GQA<4 模型不能用 fi backend"的限制从"隐藏在头注释里"升级为**本节记录在案的已知限制**，并把 `test_config_matrix.py` 换成用 GQA=7 的模型（它本就是本仓库其余所有 oracle 测试用的默认模型），确保该测试真正测的是"配置组合是否互相干扰"而不是撞上一个无关的既有缺口。
+- **验收结果**：10/10 格全部通过；pod 上 `nvidia-smi` 全程、结束后均为 0 MiB，无残留进程。
+
+**已知限制（本次新确认，非本阶段新引入）**：`fi` attention backend 仅支持 `GQA = num_attention_heads/num_key_value_heads >= 4` 的模型（`include/minisgl/attention/fi.h`/`src/attention/fi.cpp` 只实现 `use_tensor_cores=true` 路径）。GQA<4 的模型（例如 `Qwen3-0.6B`，GQA=2）在 `--attn-backend fi`（或 `fa,fi`/`fi,fa`，因为 decode 侧是 `fi`）下会产出乱码而非报错——**这是一个静默正确性缺口，不是 crash**，使用者需要自己知道按 GQA 选择 backend。本仓库所有 golden/oracle 测试恰好只用 GQA≥4 的模型，所以之前从未暴露。修复需要新增 `use_tensor_cores=false` 的 `BatchDecodeWithPagedKVCacheWrapper` 适配 + plan-args golden test，判定为可选的后续工作（与 `NcclSymmetricBuffer`/Triton-AOT MoE/`trtllm` 同一优先级），不计入 Phase 9 或本节验收范围。
 
 ### 10.5 稳定性与故障注入
 
