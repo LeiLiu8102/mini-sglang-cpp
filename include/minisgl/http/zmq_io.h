@@ -2,9 +2,15 @@
 // design.md §6.1's "single ZMQ thread" rule: a ZMQ socket is used by exactly one thread. Drogon's N IO threads
 // all want to push TokenizerMsg to the tokenizer process, so they hand serialized bytes to this class's MPSC
 // queue instead of touching a socket directly; one dedicated std::thread drains the queue and owns BOTH the
-// outgoing PUSH socket and the incoming frontend PULL socket, using zmq_poll + an inproc:// PAIR socket purely
-// as a cross-thread wakeup (mutex+deque chosen over moodycamel::ConcurrentQueue -- design.md offers either;
-// this avoids a 4th new third-party dependency for Phase 5).
+// outgoing PUSH socket and the incoming frontend PULL socket, using zmq_poll + an inproc:// PUSH/PULL pair
+// purely as a cross-thread wakeup (mutex+deque chosen over moodycamel::ConcurrentQueue -- design.md offers
+// either; this avoids a 4th new third-party dependency for Phase 5).
+//
+// The wakeup pair MUST be PUSH/PULL, not PAIR (design.md §10.5, found via a soak test + gdb): PAIR allows
+// exactly one connected peer, but every one of Drogon's N IO threads calls send() concurrently and each
+// independently connects its own short-lived socket to the same inproc:// wakeup address -- see send()'s
+// comment in the .cpp for the full failure mode (every IO thread ends up permanently blocked inside
+// zmq_send, which looks from the outside like the whole server hanging under load).
 #include <atomic>
 #include <condition_variable>
 #include <deque>

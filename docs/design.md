@@ -1293,7 +1293,7 @@ tests/
 
 ### 10.5 稳定性与故障注入
 
-- **长跑**：30–60 分钟，随机长度/随机共享前缀/随机取消，TP=4，所有优化全开。期间每分钟抓 `nvidia-smi` 显存，**断言不单调上涨**（泄漏检测）；结束后 `check_integrity`。⚠️ **已跑，过程中发现一个真实的、严重的、可复现的 bug，见下方记录——这不是"验收通过"，是"长跑本身证明了必要性"**。
+- **长跑**：30–60 分钟，随机长度/随机共享前缀/随机取消，TP=4，所有优化全开。期间每分钟抓 `nvidia-smi` 显存，**断言不单调上涨**（泄漏检测）；结束后 `check_integrity`。✅ **已跑，过程中发现并修复了一个真实的、严重的 bug，见下方记录**。
 - **故障注入**：`kill -9` 某个 tokenizer / 某个 TP rank / detokenizer，断言 launcher 在超时内清理全部并非零退出；`kill -9` launcher，断言子进程因 `PDEATHSIG` 退出、`/tmp/minisgl_*` 无残留（socket 文件由 launcher 的 atexit/信号清理，`kill -9` 情形下会残留——这是可接受的，改为在**下次启动时清理同前缀陈旧文件**并在测试里验证）。
 
 **完成记录（2026-12-07，长跑测试 + 一个真实发现的 bug）**：
@@ -1311,7 +1311,33 @@ tests/
   - ❌ 不是调度器/tokenizer 端卡住——卡死期间用 `/proc/<pid>/task/*/status``/wchan`（环境里 `ptrace_scope=1` 且容器里改不了，`gdb -p`/`strace` 均不可用，只能用 `/proc` 直接读）逐一检查了 scheduler ×4、tokenizer、以及 launcher 自己的全部线程：scheduler 的 worker 线程全部卡在 `futex_wait_queue`（这是它们平时空闲等待时的正常状态，不是新增的阻塞），4 个 `DrogonIoLoop` 线程全部卡在 `ep_poll`/`do_poll`（epoll 空闲等待态,不是用户态锁等待——如果是卡在某个 `std::mutex` 应该显示 `futex_wait_queue`,这里没有）。即：**所有线程在检查时刻都"正常空闲"，但外部请求完全得不到响应**——这意味着问题不是某个线程被锁住，而是"新连接没有被 accept，或已建立的连接的回调从未被触发"这一类更底层的问题。
   - 一度怀疑是某个 LISTEN socket 的 accept 队列堆积（`/proc/net/tcp` 里一度读到 `rx_queue=0x176=374`），但后续在全新端口上复测，`rx_queue` 始终是个位数、不随故障复现而持续增长——**那次 374 的读数现在判断是不同测试轮次之间端口复用造成的历史残留读数，不是本次故障的直接证据**，记录在这里是为了说明"排查方向上我也走过一次弯路，这个数字不能作为结论"。
   - 通过 Drogon/trantor 源码（`build/_deps/drogon-src`）确认：`#ifdef __linux__` 分支下，Drogon **默认在每个 IO 线程上各自起一个独立的 listen socket**（而不是单一监听线程 + 分发），所以 4 个 `DrogonIoLoop` 线程每个都同时是 acceptor 和请求处理线程——如果某个请求处理回调曾经同步阻塞过（哪怕极短暂),会连带卡住同一线程的 `accept()`,这与"全部线程同时失去响应"的现象在方向上是吻合的,但**没有找到那一小段同步阻塞具体发生在哪一行**——受限于容器环境 `ptrace_scope` 为 1、无法 `gdb -p`/`strace` 附加到活跃进程,只能到这一步,没能抓到卡死瞬间的真实调用栈。
-- **结论**：这是一个**真实存在、可稳定复现的严重 bug**（并发 HTTP 流量下服务器最终完全失去响应，且无法被 `SIGTERM` 优雅恢复),但本次调查**未能定位具体代码行**——受限于当前 pod 容器的 ptrace 限制,这是下一步排查的硬性阻塞点。不把这个标记为"已修复"或者悄悄忽略；下一步建议：(a) 找一个允许 `ptrace`/`CAP_SYS_PTRACE` 的环境重跑并抓栈,或 (b) 在 `src/http/server.cpp`/Drogon 的回调路径里加日志时间戳做二分定位,而不是继续靠黑盒猜测。
+**根因定位与修复（2026-12-08，拿到 `ptrace` 权限后的后续排查）**：
+
+重建了 `gpu-test` pod（原 pod 的容器 `securityContext` 没有 `CAP_SYS_PTRACE`，`/proc/sys/kernel/yama/ptrace_scope=1` 在容器里又改不了，`gdb -p`/`strace` 直接被拒绝"Inappropriate ioctl for device"——这是上面调查卡住的唯一原因），新 pod 的 `securityContext.capabilities.add: [SYS_PTRACE]` 加上后 `gdb -p` 立刻可用。按同样的复现步骤（8 路并发纯非流式 `requests.Session().post(...)`，不需要取消逻辑）复现卡死后，`gdb -p <launcher_pid> -batch -ex "thread apply all bt"` 抓到了关键证据：
+
+```
+Thread 2/3/4/5 (全部 4 个 DrogonIoLoop 线程，调用栈完全相同):
+#0  poll ()
+#1-3 (libzmq 内部)
+#4  zmq_send ()
+#5  zmq::detail::socket_base::send (...)
+#6  minisgl::ipc::Socket::send_raw (...)
+#7  minisgl::http::ZmqIoThread::send (...)
+#8  minisgl::http::ApiServer::collect_response (...) at src/http/server.cpp:128
+```
+
+**4 个 `DrogonIoLoop` 线程，一个不差，全部卡在同一行 `zmq_send()` 里**——这就是为什么从外部看像是"整个服务器失去响应"：能够 `accept()` 新连接、处理新请求的线程，恰好就是被卡住的那几个线程本身。
+
+**根因**：`src/http/zmq_io.cpp::ZmqIoThread::send()` 用一个 `inproc://` **`PAIR`** 类型的 socket 做跨线程"叫醒"信号（每次 `send()` 调用都临时 `connect` 一个新的 PAIR socket，发一个字节的 nudge，见代码注释"a short-lived PAIR connect per send is simpler than keeping one open per caller thread"）。**`ZMQ_PAIR` 这个 socket 类型的语义是只允许恰好一个对端连接**——但 `send()` 会被 Drogon 的全部 N 个 IO 线程并发调用（每个处理 HTTP 请求的线程各自独立 `connect` 一次），只有第一个抢到"配对"的线程能真正把数据发出去，剩下的线程的 `connect`+`send_raw("data")` 实际上是在对一个 libzmq 永远不会真正建立配对的连接发送数据——这些发送会排队，排到默认的 `ZMQ_SNDHWM`（1000）用满后，`zmq_send()` 直接**无限期阻塞**。持续并发负载下，越来越多的 IO 线程会在争抢这个"配对"名额时排到后面、堵死，最终全部 4 个线程同时卡死，整个进程失去响应（`SIGTERM` 也救不回来，因为 `drogon::app().quit()` 本身需要某个事件循环线程去处理，而所有事件循环线程都卡在这里）。
+
+**修复**：把这个唤醒信号的 socket 类型从 `PAIR` 换成 `PUSH`/`PULL`——`run()` 侧绑定一个 `PULL`，每次 `send()` 调用临时 `connect` 一个 `PUSH`。`PUSH`/`PULL` 是正确的多发送者对一个接收者模式（没有 `PAIR` 的"恰好一个对端"限制），修了 `src/http/zmq_io.cpp`/`include/minisgl/http/zmq_io.h` 共两处 socket 类型（`stop()`/`send()`/`run()` 三个函数）。
+
+**验证**：
+- 同样的 8 路并发非流式复现脚本，换成修复后的二进制跑 3 分钟：**10136 个请求全部成功，0 错误**（修复前这个配置通常在 30–45 秒内就卡死）；跑完后立刻 `curl /v1` 响应时间 8ms（修复前这一步直接 10 秒超时）。
+- 重跑committed 的 `tests/interop/test_soak.py`（5 分钟、12 并发、含裸 socket 取消逻辑，与最初触发 bug 的那次完全同构）：**`SOAK PASS`，4000 个请求完成、0 错误、730 次取消全部被正确处理**，显存全程持平、结束后干净回落到 0。
+- 重跑 `tests/interop/test_config_matrix.py`（10 个 pairwise 格子）：**10/10 通过**。
+- 全量 `ctest`：**144/145 通过**（唯一失败项 `SglOps.Fp32CosSinCacheIsMoreAccurateThanBf16` 是 design.md 自己早就记录过的历史已知 flaky 项，与本次改动无关，见 Phase 8 完成记录）。
+- 过程中顺带发现一个**调试基础设施问题**（不是产品代码,不需要修）：`CAP_SYS_PTRACE` 是修出这个 bug 的硬性前提——没有它，gdb/strace 完全不可用，只能靠 `/proc` 的 `wchan` 字段做间接推断（能看出"线程在 epoll/poll 里空闲"，但看不出"线程卡在用户态函数调用栈的哪一行"，这正是上一轮调查卡住的原因）。以后在新 pod 上做类似的并发/死锁排查，应该一开始就在 pod spec 里加上这个 capability。
 - **非 bug 但值得记录的测试基础设施坑**：`subprocess.Popen(..., stdout=subprocess.PIPE)` 不配合持续读取,会在 launcher 的常规日志输出撑满 64KB 管道缓冲区后让 launcher 自身阻塞在下一次 `write()`——第一次跑的 90 秒 dry-run 曾被这个坑误导,表现几乎与上面的真实 bug一样(请求超时),直到改成把 launcher 输出重定向到文件才排除;这也是为什么上面每一步排障都要先确认"这不是我测试脚本自己的问题"才继续往下查。
 - **GPU 资源方面的验收**：15 分钟长跑期间显存读数前半段均值与后半段均值差值为 **0 MiB**（4 张卡全部），`SIGKILL` 强制终止后 4 张卡均回落到 0 MiB——**泄漏检测这一项本身是通过的**,真正的问题是上面描述的连接层/事件循环卡死,与显存泄漏是两个独立的维度。
 - **Sanitizer**：L0 全量 ASan+UBSan（Mac 上跑）；api_server 多线程部分 TSan；GPU 代码用 `compute-sanitizer memcheck/racecheck/synccheck` 跑 L1 与一次完整生成。

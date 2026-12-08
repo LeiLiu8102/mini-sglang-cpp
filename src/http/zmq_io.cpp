@@ -32,7 +32,7 @@ void ZmqIoThread::stop() {
   if (stop_.exchange(true)) return;  // already stopping/stopped
   wait_until_ready();
   // Wake the poll loop so it notices stop_ promptly instead of waiting out its next poll timeout.
-  ipc::Socket wake(zmq::socket_type::pair, wakeup_addr_, ipc::Bind::Connect);
+  ipc::Socket wake(zmq::socket_type::push, wakeup_addr_, ipc::Bind::Connect);
   wake.send_raw("stop");
   if (thread_.joinable()) thread_.join();
 }
@@ -44,11 +44,22 @@ void ZmqIoThread::send(const TokenizerMsg& msg) {
     send_queue_.push_back(std::move(bytes));
   }
   wait_until_ready();
-  // Nudge the ZMQ thread. A short-lived PAIR connect per send is simpler than keeping one open per caller
+  // Nudge the ZMQ thread. A short-lived PUSH connect per send is simpler than keeping one open per caller
   // thread (which socket-per-thread discipline would otherwise require); ipc/inproc connect is cheap, and
   // this is not a hot path Phase 5 needs to optimize (non-streaming requests only).
+  //
+  // MUST be PUSH, not PAIR (this was a real bug, found via a soak test + gdb, design.md §10.5): PAIR allows
+  // exactly one connected peer. Drogon's N IO threads all call send() concurrently, each independently
+  // connecting a fresh socket to this same inproc:// address -- only one of those PAIR connections can ever
+  // actually pair up with run()'s bound socket; every other thread's send_raw("data") queues against a
+  // connection libzmq will never complete, and once that queue hits its default send-HWM (1000), send()
+  // blocks forever. Under sustained concurrent HTTP load this froze every Drogon IO thread inside zmq_send
+  // simultaneously (confirmed via `thread apply all bt` across all 4 threads, each at the identical frame),
+  // which looks identical to a hung server from the outside -- no new connections get accepted because the
+  // very threads that would accept them are blocked here. PUSH/PULL is a correct many-senders-to-one-
+  // receiver pattern (unlike PAIR) and has no such exclusivity constraint.
   try {
-    ipc::Socket wake(zmq::socket_type::pair, wakeup_addr_, ipc::Bind::Connect);
+    ipc::Socket wake(zmq::socket_type::push, wakeup_addr_, ipc::Bind::Connect);
     wake.send_raw("data");
   } catch (...) {
     // Thread may already be stopping; the enqueued bytes are simply never sent in that case, which is fine
@@ -59,7 +70,8 @@ void ZmqIoThread::send(const TokenizerMsg& msg) {
 
 void ZmqIoThread::run() {
   // This thread, and ONLY this thread, touches these three sockets from now on (design.md §6.1's rule).
-  ipc::Socket wakeup(zmq::socket_type::pair, wakeup_addr_, ipc::Bind::Create);
+  // PULL (not PAIR, see send()'s comment): accepts fan-in from every caller thread's short-lived PUSH socket.
+  ipc::Socket wakeup(zmq::socket_type::pull, wakeup_addr_, ipc::Bind::Create);
   {
     std::lock_guard lk(ready_mu_);
     ready_ = true;
