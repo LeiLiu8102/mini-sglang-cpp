@@ -249,7 +249,13 @@ int main(int argc, char** argv) {
   // app().run() blocks the calling thread until app().quit() (or a fatal drogon-internal error) returns it.
   http::ApiServer api({a.model_dir, frontend_addr, detok_addr});
   api.register_routes();
-  drogon::app().setThreadNum(a.io_threads).addListener(a.host, a.port);
+  // Drogon force-closes any connection idle (no read/write) for `setIdleConnectionTimeout` seconds,
+  // default 60. A streaming chat request can legitimately sit with zero bytes written for well over a
+  // minute while queued behind other requests' prefill (no equivalent cap on the scheduler side, and no
+  // equivalent timeout in Python's uvicorn) -- under load this silently truncates the stream mid-flight
+  // (client sees "incomplete chunked read"), not a hang, so it doesn't show up in the soak test's hang
+  // detection. Disable it (0 = never) to match uvicorn's behavior.
+  drogon::app().setIdleConnectionTimeout(0).setThreadNum(a.io_threads).addListener(a.host, a.port);
 
   std::atomic<bool> monitor_should_run{true};
   std::thread monitor([&] {

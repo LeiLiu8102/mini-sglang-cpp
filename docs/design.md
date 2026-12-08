@@ -1291,6 +1291,26 @@ tests/
 - **一个真实的测试基础设施坑（和两个引擎本身都无关）**：用 `nohup python3 -m minisgl ... &` 的方式起 Python 参考服务器做对比时，`kill` 父进程后 `multiprocessing.Process` 启的 scheduler/tokenizer 子进程没有一起退出（`nvidia-smi` 显示 GPU 0 残留 2395 MiB，`ps` 能看到两个存活的 `spawn_main` 子进程）——因为 `nohup ... &` 起的父进程被 kill 时，Python 自己的 `multiprocessing` 没有对应的 `PR_SET_PDEATHSIG`/信号转发机制去通知子进程。手动 `kill -9` 两个子进程后显存立刻回落到 0。这不是 Python 引擎本身的 bug（真实的 CLI 用法是前台运行、Ctrl-C 触发 `KeyboardInterrupt` → `scheduler.shutdown()`，这条路径没问题，`launch.py` 里也确实处理了），只是我这次用 `nohup+&` 驱动它做对比测试时没有复刻等价的信号转发——记录在这里，供以后再跑这类对比测试时注意（C++ 的 `minisgl_launcher` 本身没有这个问题：它自己的 `terminate_all` 逻辑 + 子进程的 `PR_SET_PDEATHSIG` 覆盖了这种情况）。
 - **验收结果**：C++/Python 两次运行后 `nvidia-smi` 均干净回落到 0 MiB（在手动清理上述残留子进程后）。
 
+**完成记录（2026-12-08，用更大模型 Qwen2.5-7B-Instruct 重跑 + 发现并修复一个真实的空闲连接超时 bug）**：
+
+0.5B 模型两侧算力都远没跑满，差距主要是调度开销，不足以体现"真实推理工作负载"下的差距。换用 `Qwen2.5-7B-Instruct`（28 attention heads、4 KV heads、GQA=7，TP=1 单卡 bf16 ~15GB，KV cache 两侧都自动/手动配到同样的 94985/95000 token 预算）重跑同一个 `bench_simple.py`（64 并发、`MAX_INPUT=8192`、输出长度随机 16–1024）。
+
+**第一次跑在两侧都直接失败**（不是量级问题，是一个真实的连接层 bug，与已经修复的 ZMQ PAIR/PUSH-PULL 死锁无关——那次服务器进程整体失去响应；这次服务器本身一直健康，只是某个流式连接被意外单独切断）：64 个并发请求里，有的要在 prefill 队列里等超过 60 秒才轮到（7B 比 0.5B 慢得多，`--max-prefill-length 8192` 等于最长 prompt，相当于不分块，调度器无法让全部 64 个请求的 prefill 同时跑完），这段等待期间对应的 HTTP 连接**没有任何字节被写入**。而 Drogon 的 `HttpAppFramework::setIdleConnectionTimeout` 默认值是 **60 秒**（`idleConnectionTimeout_{60}`，见 `build/_deps/drogon-src/lib/src/HttpAppFrameworkImpl.h:698`），到点就无条件强制断开该连接——客户端因此看到 `peer closed connection without sending complete message body (incomplete chunked read)`，`asyncio.gather`（`bench_simple.py` 内部没传 `return_exceptions=True`）整批请求跟着被取消。Python 的 `uvicorn.run(app, host=host, port=port)`（`server/api_server.py:450`）没有传对应配置，默认没有这类"空闲流式连接"超时，所以 Python 侧从未复现——**这不是对比基准的问题，是 C++ 版一个真实缺失的配置**，只是因为 0.5B 模型跑得够快、请求从不会排队超过 60 秒，之前所有测试（包括 §10.5 的 15 分钟长跑）都没有踩到。
+
+**修复**：`apps/minisgl_launcher.cpp` 的 `drogon::app()` 初始化处新增 `.setIdleConnectionTimeout(0)`（0 = 禁用，按文档"disable 后 drogon 不会主动关闭空闲连接"），对齐 uvicorn 的行为。改动在真实 pod 上重新编译验证。
+
+**修复后重跑（两侧配置对齐：`fa` + radix + page_size=1 + overlap + CUDA graph `[1,2,4,...,160]`，同一个模型/种子）**：
+
+| 指标 | C++ | Python |
+|---|---|---|
+| TTFT avg | 48762 ms | 51295 ms |
+| TPOT avg | 74.53 ms | 73.90 ms |
+| E2E avg | 84.91 s | 87.14 s |
+| Duration | 140.97 s | 141.69 s |
+| Throughput | 221.09 token/s | 219.99 token/s |
+
+两者相差 **<1%**，基本打平——比 0.5B 模型测出的 ~2.7% 差距更接近，符合预期：7B 模型下大头时间花在两侧共用的同一套 sgl_kernel/FlashInfer CUDA kernel 里的矩阵乘法上，调度/HTTP 层的语言差异被摊薄到几乎测不出来。64/64 请求全部成功（无超时/断连），两次运行后 `nvidia-smi` 均干净回落到 0 MiB。
+
 ### 10.5 稳定性与故障注入
 
 - **长跑**：30–60 分钟，随机长度/随机共享前缀/随机取消，TP=4，所有优化全开。期间每分钟抓 `nvidia-smi` 显存，**断言不单调上涨**（泄漏检测）；结束后 `check_integrity`。✅ **已跑，过程中发现并修复了一个真实的、严重的 bug，见下方记录**。
