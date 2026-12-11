@@ -1311,6 +1311,37 @@ tests/
 
 两者相差 **<1%**，基本打平——比 0.5B 模型测出的 ~2.7% 差距更接近，符合预期：7B 模型下大头时间花在两侧共用的同一套 sgl_kernel/FlashInfer CUDA kernel 里的矩阵乘法上，调度/HTTP 层的语言差异被摊薄到几乎测不出来。64/64 请求全部成功（无超时/断连），两次运行后 `nvidia-smi` 均干净回落到 0 MiB。
 
+**真实 trace 回放 benchmark（2026-12-08，仅跑通 C++ 侧；Python 侧对比未完成——下次要继续时从这里接着做）**：
+
+`bench_simple.py` 是均匀随机到达（64 并发同时发出），不代表真实线上请求的到达节奏。为了用更接近生产的负载形状测，改用上游 `benchmark/online/bench_qwen.py` 依赖的阿里 Qwen-Bailian 真实使用 trace（`qwen_traceA_blksz_16.jsonl`，已下载到 pod 的 `/root/mini-sglang/benchmark/online/qwen_traceA_blksz_16.jsonl`，43058 行，每行一条真实请求记录：到达时间戳 + input/output 长度 + 多轮会话信息）。
+
+本地新建了一个精简版脚本 `/root/mini-sglang/benchmark/online/bench_qwen_n300.py`（内容见下，基于上游 `bench_qwen.py` 改写）：`N` 从上游默认的 1000 降到 **300**（降低单次 scale 的实跑时长），`SCALES` 保持上游的 `[0.4, 0.5, 0.6, 0.7, 0.8, 1.6]`（`scale` 是时间戳缩放系数，越小 = 请求到达越密集/并发度越高，越大 = 到达越稀疏）。因为改了 `N` 和跳过了上游脚本自带的下载步骤（trace 文件路径直接硬编码为已下载好的本地路径），**这不是上游默认参数的复现**，之后再看这组数字要记住这一点：
+
+```python
+TRACE_PATH = "/root/mini-sglang/benchmark/online/qwen_traceA_blksz_16.jsonl"
+N = 300  # 上游默认 1000
+SCALES = [0.4, 0.5, 0.6, 0.7, 0.8, 1.6]  # 与上游一致
+```
+
+配置与前一次 7B dense benchmark 相同：C++ `minisgl_launcher --attn-backend fa --cache-type radix --page-size 1 --num-pages 95000 --max-running-req 256 --max-prefill-length 8192 --cuda-graph-bs 1,2,4,...,160 --overlap`。
+
+**C++ 侧结果（6 个 scale 全部跑完，300/300 请求全部成功，无超时/断连——验证了 §10.4 item 10 修复的 idle-timeout bug 在这种更贴近真实到达节奏的负载下也没有复发）**：
+
+| scale | TTFT avg | TTFT p99 | TPOT avg | TPOT p99 | E2E avg | E2E p99 | Duration | Throughput |
+|---|---|---|---|---|---|---|---|---|
+| 0.4（最密集） | 1878 ms | 10702 ms | 82.11 ms | 174.66 ms | 31.68 s | 113.11 s | 152.68 s | 717.00 token/s |
+| 0.5 | 121.50 ms | 222.90 ms | 70.83 ms | 164.72 ms | 25.83 s | 105.42 s | 154.89 s | 706.83 token/s |
+| 0.6 | 123.27 ms | 398.48 ms | 64.55 ms | 136.22 ms | 23.55 s | 101.79 s | 161.16 s | 679.28 token/s |
+| 0.7 | 119.19 ms | 324.65 ms | 59.68 ms | 130.42 ms | 21.78 s | 99.48 s | 168.73 s | 648.75 token/s |
+| 0.8 | 114.56 ms | 249.85 ms | 56.16 ms | 121.97 ms | 20.49 s | 98.43 s | 177.42 s | 616.98 token/s |
+| 1.6（最稀疏） | 100.90 ms | 135.97 ms | 43.15 ms | 79.11 ms | 15.76 s | 90.93 s | 249.24 s | 439.13 token/s |
+
+规律符合直觉：scale 越小，到达越密集，排队/竞争越重，TTFT 均值和尾部（p99/max）被拉得很高（scale=0.4 时 TTFT avg 1878ms，max 10940ms，比 scale=1.6 高一个量级），但单位时间处理的请求更多，整体吞吐（token/s）反而最高；scale 越大，到达越稀疏，每个请求几乎不用排队（TTFT 均值稳定在 100~125ms），但吞吐跟着降到 439 token/s。这条 trade-off 曲线本身就是一个有用的验证——说明调度器在不同到达率下的排队行为符合预期，不是一个平的、与负载无关的数字。
+
+**Python 侧未跑**：原计划用同样的 trace/脚本对 Python 参考实现跑一遍做对比，但在切换到 Python server 时卡在"定位 Qwen2.5-7B-Instruct 权重目录"这一步（`find` 超时，模型路径变量没取到值），随后收到用户指示"不用再跑实验了"，对比到此中止。**下次要继续对比时**：C++ 侧数据已经在上表，只需要启动 Python 参考 server（`python3 -m minisgl --model-path <正确的 Qwen2.5-7B-Instruct 路径> --port 1919 --host 127.0.0.1 --attention-backend fa --cache-type radix --page-size 1 --max-running-requests 256 --max-prefill-length 8192`）跑同一个 `bench_qwen_n300.py`，把结果填进上表旁边即可，不需要重跑 C++ 侧。
+
+**TP=2/4 多卡吞吐对比未开始**：此前提议的第二个 benchmark 方向（Qwen2.5-7B 的 4 个 KV head 可以被 TP=2/4 整除，没有 GQA 复制分支问题），用户确认跑 benchmark 时尚未明确是否要跑这一项，且在上面的 trace benchmark 做完、Python 对比侧卡住之前就被用户叫停了，完全没有开始执行。
+
 ### 10.5 稳定性与故障注入
 
 - **长跑**：30–60 分钟，随机长度/随机共享前缀/随机取消，TP=4，所有优化全开。期间每分钟抓 `nvidia-smi` 显存，**断言不单调上涨**（泄漏检测）；结束后 `check_integrity`。✅ **已跑，过程中发现并修复了一个真实的、严重的 bug，见下方记录**。
